@@ -2,7 +2,7 @@
 
 תוסף ניסיוני, גרסה 0.3.3, לאוצריא 0.9.98.2 ומעלה. הנוסח נערך בקורא של אוצריא עצמה, עם הבאנר וסימון הפסקאות המתוקנות שלה. התוסף שומר את התיקונים, מציג התנגשויות להחלטה ושולח דיווחים דרך `feedback.submitBookCorrection`. הספר, קובץ המקור ומסד הספרייה אינם משתנים.
 
-אוצריא 0.9.98.2 היא הגרסה הרשמית הראשונה שכוללת את כל ה־API שהתוסף צריך: סשני התיקון והטיוטות, `feedback.submitBookCorrection` וכפתור ההחלפה בשדה החיפוש (כולם מ־0.9.98.1 במפרט אוצריא). התוסף אינו דורש רשת: הוא אינו מצהיר על `network` או על הרשאת `network.*`, הדיווחים נשלחים דרך אוצריא, והוא זמין גם במצב „ללא גישה לאינטרנט”. הקוד הקודם של [גרסה 0.2.2](https://github.com/Yehuda-Zakesh/otzaria-book-corrections/tree/7c55bbd9c832e4aca4ee9eec43975bf25e82b576) נשאר זמין בהיסטוריית המאגר.
+אוצריא 0.9.98.2 היא הגרסה הרשמית הראשונה שכוללת את כל ה־API שהתוסף צריך: סשני התיקון והטיוטות, `feedback.submitBookCorrection` וכפתור ההחלפה בשדה החיפוש (כולם מ־0.9.98.1 במפרט אוצריא). התוסף אינו דורש רשת: הוא אינו מצהיר על `network` או על הרשאת `network.*`, הדיווחים נשלחים דרך אוצריא, והוא זמין גם במצב „ללא גישה לאינטרנט”. הקוד הקודם של [גרסה 0.2.2](https://github.com/yeuda-zaksh/otzaria-book-corrections/tree/7c55bbd9c832e4aca4ee9eec43975bf25e82b576) נשאר זמין בהיסטוריית המאגר.
 
 ## שימוש
 
@@ -33,14 +33,14 @@
 
 `npm run qa` מריץ check (תחביר, bundle, דרישת מינימום 0.9.98.2 וחוזה ה־API), בדיקות Node, בדיקת דפדפן ואריזה ל־`dist/book-corrections-0.3.3.otzplugin`. בדיקות Node והדפדפן משתמשות במודל של חוזה המארח (`test/fake-otzaria.mjs`); זו **אינה** בדיקת אינטגרציה מול אוצריא. האימות הרשמי ב־CI מוצמד למפרט של תג השחרור `0.9.98.2+807` (`1b9f23664`). הבדיקות החיות והמגבלות מתועדות ב־[docs/QA.md](docs/QA.md).
 
-הריפו: [Yehuda-Zakesh/otzaria-book-corrections](https://github.com/Yehuda-Zakesh/otzaria-book-corrections).
+הריפו: [yeuda-zaksh/otzaria-book-corrections](https://github.com/yeuda-zaksh/otzaria-book-corrections).
 
 ## CI ופרסום ב-GitHub
 
 - **Package plugin**: ריצה נפרדת לאריזה בלבד, בכל push ל-main, PR אליו או ידנית. בודקת ואורזת את התוסף להורדה כ-artifact בשם `book-corrections` למשך 14 יום. אינה יוצרת Release, אינה משתמשת בסודות ואינה פונה לחנות אוצריא.
 - **CI**: בכל push ל-main, PR אליו או הפעלה ידנית. בדיקות ב-Windows וב-Linux עם Node 22 ו-24, QA בדפדפן, אימות רשמי מול מפרט ה־API של 0.9.98.2 ואריזה; דרישת ההתקנה במניפסט היא 0.9.98.2. קובץ ההתקנה ותצלומי הבדיקה נשמרים כ-artifacts למשך 14 יום.
 - **Publish GitHub release**: ידנית דרך Actions או בדחיפת תג `v<version>` התואם לגרסת המניפסט. רצה קודם כל חבילת ה-CI, ורק לאחר הצלחה מתפרסם אותו artifact כ-Release. תג שאינו תואם לגרסה נדחה; Release קיים אינו נדרס.
-- **Publish to Otzaria**: ידנית דרך Actions, מענף main בלבד. מריצה CI ומשתמשת באותו קובץ שנבדק. יש להגדיר `OTZARIA_USER` ו-`OTZARIA_PASSWORD` ב-[Repository secrets](https://github.com/Yehuda-Zakesh/otzaria-book-corrections/settings/secrets/actions). בפרסום ראשון מצורף `screenshots/main.png`, ויש לסמן הסכמה לקבלת דיווחי משתמשים. פרסום ראשון ממתין לאישור מנהל החנות.
+- **Publish to Otzaria**: ידנית דרך Actions, מענף main בלבד. מריצה CI ומשתמשת באותו קובץ שנבדק. יש להגדיר `OTZARIA_USER` ו-`OTZARIA_PASSWORD` ב-[Repository secrets](https://github.com/yeuda-zaksh/otzaria-book-corrections/settings/secrets/actions). בפרסום ראשון מצורף `screenshots/main.png`, ויש לסמן הסכמה לקבלת דיווחי משתמשים. פרסום ראשון ממתין לאישור מנהל החנות.
 
 פרסום אינו מופעל אוטומטית בדחיפה ל-main. ריצות PR ו-CI אינן מקבלות סודות חנות ואינן מפרסמות. ה-Actions מוצמדים ל-commit מאומת. [מקור כלי האימות והפרסום הרשמי](https://github.com/Otzaria/otzaria-plugin-validator).
 
