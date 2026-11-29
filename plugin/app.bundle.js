@@ -444,8 +444,19 @@ const MERGED = `${PREFIX}merged:`;
 const SCHEMA = 1;
 const hash = value => reportSha256(JSON.stringify(value)).slice(0, 40);
 const keyPart = value => encodeURIComponent(String(value));
-const changeKey = (bookUid, change) =>
-  hash(['change', bookUid, change.sectionIndex, change.originalSourceText, change.proposedText]);
+// A proposal is immutable, so its key is computed once (bounded memo).
+const changeKeys = new Map();
+const CHANGE_KEY_MEMO = 5000;
+const changeKey = (bookUid, change) => {
+  const id = `${bookUid}\u0000${change.sectionIndex}\u0000${change.originalSourceText}\u0000${change.proposedText}`;
+  let key = changeKeys.get(id);
+  if (key === undefined) {
+    key = hash(['change', bookUid, change.sectionIndex, change.originalSourceText, change.proposedText]);
+    if (changeKeys.size >= CHANGE_KEY_MEMO) changeKeys.delete(changeKeys.keys().next().value);
+    changeKeys.set(id, key);
+  }
+  return key;
+};
 // Same structured key as the Otzaria cookbook, scoped to the book.
 const conflictKey = (bookUid, conflict) =>
   hash(['conflict', bookUid, conflict.sectionIndex, conflict.originalSourceText, conflict.proposedText]);
@@ -471,6 +482,10 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
   // writes/removals, but do not fetch every historical record after each click.
   // Acknowledgement readbacks below deliberately bypass this cache.
   const recordCache = new Map();
+  // Derived state per book, reused while the book's record keys are unchanged.
+  // Callers receive copies, never these objects.
+  const bookCache = new Map();
+  let fingerprint = 0, historyFingerprint = 0, lastBooks = '';
   let recordReads = Promise.resolve();
   function readRecords() {
     const result = recordReads.then(() => readAll(call, recordCache));
@@ -484,6 +499,8 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
     return true;
   }
   const store = {
+    /** Work counts, for tests and diagnostics. */
+    stats: { booksComputed: 0 },
     /** Durably saves the complete content of one acknowledgeable version.
      * Throws on any storage failure; the caller must not acknowledge then. */
     async saveVersion(source, { sessionId = null, revision = null, attributed = false } = {}) {
@@ -598,10 +615,41 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
       const generation = item.generation ?? 0;
       await store.recordSubmission(bookUid, item.key, reportIdFor(item.key, generation), 'id_consent', { generation });
     },
+    /** The merged state. A book whose records did not change is not parsed,
+     * merged or hashed again; adding a record to one book recomputes only it.
+     * Fingerprints are counters that change exactly when the content does. */
     async load() {
       const records = await readRecords();
-      return { ...mergeRecords(records), fingerprint: hash(records.map(record => record.key).sort()),
-        historyFingerprint: hash(records.filter(record => record.key.startsWith(RESOLVED)).map(record => record.key).sort()) };
+      const groups = new Map();
+      for (const record of records) {
+        if (record.key.startsWith(INTENT) || record.key.startsWith(INTENT_DONE)) continue;
+        const uid = record.value?.bookUid;
+        if (!groups.has(uid)) groups.set(uid, []);
+        groups.get(uid).push(record);
+      }
+      const books = new Map();
+      let changed = false, historyChanged = false;
+      for (const [uid, list] of groups) {
+        // Listing order is part of the result (first resolution wins), so it is part of the signature.
+        const signature = list.map(record => record.key).join('\n');
+        let cached = bookCache.get(uid);
+        if (cached?.signature !== signature) {
+          const history = list.filter(record => record.key.startsWith(RESOLVED)).map(record => record.key).join('\n');
+          changed = true; historyChanged ||= cached?.history !== history;
+          cached = { signature, history, book: mergeRecords(list).books.get(uid) ?? null };
+          store.stats.booksComputed++;
+          bookCache.set(uid, cached);
+        }
+        if (cached.book) books.set(cached.book.bookUid, clone(cached.book));
+      }
+      for (const uid of [...bookCache.keys()]) {
+        if (!groups.has(uid)) { historyChanged ||= !!bookCache.get(uid).history; bookCache.delete(uid); changed = true; }
+      }
+      const order = [...books.keys()].join('\n');
+      if (order !== lastBooks) { lastBooks = order; changed = true; }
+      if (changed) fingerprint++;
+      if (historyChanged) historyFingerprint++;
+      return { books, fingerprint: `s${fingerprint}`, historyFingerprint: `h${historyFingerprint}` };
     },
     /** Removes only versions that are fully handled, after writing a floor that
      * makes the removal (and any late duplicate of those versions) inert.
@@ -609,7 +657,7 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
     async compact(state, bookUid) {
       const book = state.books.get(bookUid);
       if (!book || book.pending.length || book.conflicts.length || book.inFlight.length || !book.entries.length || book.openSessions.size) return 0;
-      const floor = Math.max(...book.entries.map(entry => entry.version));
+      const floor = book.entries.reduce((max, entry) => Math.max(max, entry.version), -Infinity);
       await setOnce(`${FLOOR}${keyPart(bookUid)}:${floor}`, { schema: SCHEMA, bookUid, version: floor });
       let removed = 0;
       for (const entry of book.entries) {
@@ -624,37 +672,59 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
 }
 
 async function newestStoredVersion(readRecords, bookUid) {
-  const versions = (await readRecords()).filter(({ key, value }) => (key.startsWith(ENTRY) || key.startsWith(FLOOR) || key.startsWith(MERGED)) &&
-    value.bookUid === bookUid && Number.isSafeInteger(value.version)).map(({ value }) => value.version);
-  return versions.length ? Math.max(...versions) : 0;
+  let newest = 0;
+  for (const { key, value } of await readRecords()) {
+    if ((key.startsWith(ENTRY) || key.startsWith(FLOOR) || key.startsWith(MERGED)) && value.bookUid === bookUid &&
+        Number.isSafeInteger(value.version) && value.version > newest) newest = value.version;
+  }
+  return newest;
 }
 
+/** A deep copy of derived state (plain objects, arrays, Maps and Sets). */
+function clone(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(clone);
+  if (value instanceof Map) return new Map([...value].map(([key, item]) => [key, clone(item)]));
+  if (value instanceof Set) return new Set([...value].map(clone));
+  const copy = {};
+  for (const key of Object.keys(value)) copy[key] = clone(value[key]);
+  return copy;
+}
+function freeze(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const key of Object.keys(value)) freeze(value[key]);
+  }
+  return value;
+}
+
+// Immutable records, parsed once. About 8 MB of serialized UTF-16, at most
+// 256 records. Records are admitted while there is room and never evicted
+// by the scan that reads them (an evicting scan larger than the capacity
+// would replace the whole cache on every pass and hit nothing). A key that
+// is no longer listed leaves the cache, which frees room for new records.
+const CACHE_RECORDS = 256, CACHE_CHARS = 4 * 1024 * 1024;
 async function readAll(call, cache = new Map()) {
   const keys = ((await call('storage.list')) ?? []).filter(key => key.startsWith(PREFIX));
   const present = new Set(keys);
   for (const key of cache.keys()) if (!present.has(key)) cache.delete(key);
   const records = new Array(keys.length);
-  let next = 0, failed = false, cachedChars = [...cache.values()].reduce((sum, value) => sum + value.length, 0);
+  let next = 0, failed = false, cachedChars = 0;
+  for (const entry of cache.values()) cachedChars += entry.chars;
   const outcomes = await Promise.allSettled(Array.from({ length: Math.min(3, keys.length) }, async () => {
     try {
     while (!failed && next < keys.length) {
       const index = next++, key = keys[index];
-      let serialized = cache.get(key);
-      if (serialized === undefined) {
-        const value = await call('storage.get', { key });
+      let value = cache.get(key)?.value;
+      if (value === undefined) {
+        value = await call('storage.get', { key });
         if (value?.schema !== SCHEMA) continue;
-        serialized = JSON.stringify(value);
-        // About 8 MB of serialized UTF-16, at most 256 immutable records.
-        if (serialized.length <= 4 * 1024 * 1024) {
-          while (cache.size && (cache.size >= 256 || cachedChars + serialized.length > 4 * 1024 * 1024)) {
-            const oldest = cache.keys().next().value;
-            cachedChars -= cache.get(oldest).length; cache.delete(oldest);
-          }
-          cache.set(key, serialized); cachedChars += serialized.length;
-        }
+        // Shared between loads, so it is frozen; callers get copies of the merged state.
+        freeze(value);
+        const chars = JSON.stringify(value).length;
+        if (cache.size < CACHE_RECORDS && cachedChars + chars <= CACHE_CHARS) { cache.set(key, { value, chars }); cachedChars += chars; }
       }
-      // Fresh objects keep callers from mutating cached snapshots.
-      records[index] = { key, value: JSON.parse(serialized) };
+      records[index] = { key, value };
     }
     } catch (error) { failed = true; throw error; }
   }));
@@ -758,18 +828,28 @@ function computeBook(book) {
       if (!finalSections.has(sectionIndex)) cancels.push(inheritedCancel(sectionIndex, sessionId, inherited));
     }
   }
-  const live = proposals.filter(proposal => !cancels.some(cancel => cancel.sectionIndex === proposal.sectionIndex &&
-    (cancel.sessionId === proposal.sessionId || (cancel.broad && proposal.version < cancel.version))));
+  // Cancels are indexed by paragraph: each proposal checks only its own.
+  const cancelsBySection = new Map();
+  for (const cancel of cancels) {
+    if (!cancelsBySection.has(cancel.sectionIndex)) cancelsBySection.set(cancel.sectionIndex, []);
+    cancelsBySection.get(cancel.sectionIndex).push(cancel);
+  }
+  const live = proposals.filter(proposal => !(cancelsBySection.get(proposal.sectionIndex) ?? []).some(cancel =>
+    cancel.sessionId === proposal.sessionId || (cancel.broad && proposal.version < cancel.version)));
   // A later proposal replaces an earlier one for the same paragraph only when
   // its session showed that paragraph from an earlier draft (it built on it).
   // A fresh edit in a session that never saw the earlier proposal is an
   // independent proposal: both stay pending. Identical proposals count once.
+  // Per paragraph: the newest version of a proposal whose session inherited it.
+  const inheritedNewest = new Map();
+  for (const later of live) {
+    if (!(book.inherited.get(later.sessionId)?.has(later.sectionIndex) ?? false)) continue;
+    inheritedNewest.set(later.sectionIndex, Math.max(inheritedNewest.get(later.sectionIndex) ?? -Infinity, later.version));
+  }
   const current = [], byKey = new Map();
   live.sort((a, b) => a.version - b.version);
   for (const proposal of live) {
-    const replaced = live.some(later => later.version > proposal.version && later.sectionIndex === proposal.sectionIndex &&
-      (book.inherited.get(later.sessionId)?.has(proposal.sectionIndex) ?? false));
-    if (replaced) continue;
+    if ((inheritedNewest.get(proposal.sectionIndex) ?? -Infinity) > proposal.version) continue;
     const key = changeKey(book.bookUid, proposal);
     if (!byKey.has(key)) { byKey.set(key, proposal); current.push(proposal); }
   }
@@ -801,6 +881,13 @@ function computeBook(book) {
   }
   book.history.sort((a, b) => b.record.at - a.record.at);
   const durable = book.entries.flatMap(entry => entry.changes.map(change => ({ change, version: entry.version })));
+  // Newest saved version of each exact change (paragraph, source, wording).
+  const sameKey = change => `${change.sectionIndex}\u0000${change.originalSourceText}\u0000${change.proposedText}`;
+  const newestDurable = new Map();
+  for (const { change, version } of durable) {
+    const id = sameKey(change);
+    if (!(newestDurable.get(id) >= version)) newestDurable.set(id, version);
+  }
   const conflicts = new Map();
   for (const entry of book.entries) for (const conflict of entry.conflicts) {
     const key = conflictKey(book.bookUid, conflict);
@@ -810,7 +897,7 @@ function computeBook(book) {
   // version that contains it as a change (a durable restore).
   // 'restored' alone is not enough: the reader copy may never have been saved.
   book.conflicts = [...conflicts.values()].filter(conflict => !book.resolutions.get(conflict.key)?.some(record => record.status === 'dismissed') &&
-    !durable.some(({ change, version }) => version > conflict.version && sameChange(change, conflict)))
+    !((newestDurable.get(sameKey(conflict)) ?? -Infinity) > conflict.version))
     .sort((a, b) => a.sectionIndex - b.sectionIndex);
   book.durableChanges = durable.map(({ change }) => change);
 }
@@ -1208,35 +1295,79 @@ function legacyParagraphChanges(item) {
   return { mapped: mapped.sort((a, b) => a.sectionIndex - b.sectionIndex), unmappable };
 }
 
+/** Summaries of one stored 0.2.2 key: what the page shows, without the book text. */
+function summarize(saved) {
+  const sessions = saved?.schemaVersion === 2 ? saved.sessions ?? [] : saved?.book ? [saved] : [];
+  const items = [];
+  for (const item of sessions) {
+    if (!item?.book?.identity || typeof item.editedText !== 'string') continue;
+    const queue = (item.queue ?? []).map(report => ({ reportId: report.payload?.report_id ?? report.submission?.reportId ?? null,
+      sent: report.sent === true, sentAt: report.sentAt ?? null, correctionSupported: report.correctionSupported ?? null,
+      reportKind: report.payload?.report_kind ?? null, submission: report.submission ?? null,
+      original: report.submission?.original ?? report.payload?.selected_text ?? '',
+      proposed: report.submission?.proposed ?? report.payload?.correction?.proposed_text ?? '',
+      sectionIndex: report.submission?.sectionIndex ?? report.payload?.location?.line_index ?? null }));
+    const { mapped, unmappable } = item.queue ? { mapped: [], unmappable: [] } : legacyParagraphChanges(item);
+    const signature = reportSha256(JSON.stringify([item.book.identity, item.editedText, item.reportedText ?? null, queue.map(report => [report.reportId, report.sent])]));
+    const identity = item.book.identity;
+    items.push({ signature, id: legacyItemKey(signature), bookUid: identity.bookUid ?? null, bookId: identity.bookId,
+      title: item.book.details?.title ?? identity.bookId, completed: !!item.completed,
+      mapped: mapped.map(change => ({ ...change, key: legacyItemKey(signature, 'change', change.sectionIndex, change.proposedText) })),
+      unmappable: unmappable.map(change => ({ ...change, key: legacyItemKey(signature, 'unmappable', change.sectionIndex ?? -1, change.proposed ?? change.proposedText) })),
+      queue: queue.map(report => ({ ...report, key: legacyItemKey(signature, 'report', report.reportId) })) });
+  }
+  return items;
+}
+
+// 0.2.2 data is never written by this plugin, but an older version in another
+// window still can. A key is summarized again only when its stored index
+// changed; a schema 3 index names immutable book and draft records, so an
+// unchanged index means unchanged content and no book is read or diffed.
+const caches = new WeakMap(); // storage call -> (key -> { stamp, items })
+// A schema 3 index is small and is its own stamp. An older inline index holds
+// the whole book text: it is stamped by its length and two independent 32-bit
+// hashes, so the text is not kept twice and is never diffed again unchanged.
+function stampOf(index) {
+  if (index == null) return null;
+  const text = JSON.stringify(index);
+  if (index.schemaVersion === 3) return text;
+  let a = 0x811c9dc5, b = 5381;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193); b = (Math.imul(b, 33) + c) | 0;
+  }
+  return `${text.length}:${(a >>> 0).toString(36)}:${(b >>> 0).toString(36)}`;
+}
+const legacyReads = { full: 0 };
+
 async function readLegacyDrafts(call) {
-  const keys = (await call('storage.list')) ?? [];
+  const keys = ((await call('storage.list')) ?? []).filter(key => LEGACY_INDEX.test(key));
   const drafts = [], seen = new Map(), failures = [];
-  for (const key of keys.filter(key => LEGACY_INDEX.test(key))) {
-    let saved;
+  if (!caches.has(call)) caches.set(call, new Map());
+  const summaries = caches.get(call);
+  for (const key of [...summaries.keys()]) if (!keys.includes(key)) summaries.delete(key);
+  for (const key of keys) {
+    let entry;
     try {
-      // readKey only: this storage object never writes its (unused) indexKey.
-      saved = await createDraftStorage(call, () => { throw new Error('read-only'); },
-        { indexKey: `nc:never-written:${key}`, readKey: key }).read();
+      const index = await call('storage.get', { key });
+      const stamp = stampOf(index);
+      entry = stamp !== null && summaries.get(key)?.stamp === stamp ? summaries.get(key) : null;
+      if (!entry) {
+        legacyReads.full++;
+        // readKey only: this storage object never writes its (unused) indexKey.
+        const saved = index?.schemaVersion === 3 ? await createDraftStorage(call, () => { throw new Error('read-only'); },
+          { indexKey: `nc:never-written:${key}`, readKey: key }).read() : index;
+        entry = { stamp, items: summarize(saved) };
+        if (stamp !== null) summaries.set(key, entry); else summaries.delete(key);
+      }
     } catch (error) { failures.push({ key, message: error.message }); continue; }
-    const sessions = saved?.schemaVersion === 2 ? saved.sessions ?? [] : saved?.book ? [saved] : [];
-    for (const item of sessions) {
-      if (!item?.book?.identity || typeof item.editedText !== 'string') continue;
-      const queue = (item.queue ?? []).map(report => ({ reportId: report.payload?.report_id ?? report.submission?.reportId ?? null,
-        sent: report.sent === true, sentAt: report.sentAt ?? null, correctionSupported: report.correctionSupported ?? null,
-        reportKind: report.payload?.report_kind ?? null, submission: report.submission ?? null,
-        original: report.submission?.original ?? report.payload?.selected_text ?? '',
-        proposed: report.submission?.proposed ?? report.payload?.correction?.proposed_text ?? '',
-        sectionIndex: report.submission?.sectionIndex ?? report.payload?.location?.line_index ?? null }));
-      const { mapped, unmappable } = item.queue ? { mapped: [], unmappable: [] } : legacyParagraphChanges(item);
-      const signature = reportSha256(JSON.stringify([item.book.identity, item.editedText, item.reportedText ?? null, queue.map(report => [report.reportId, report.sent])]));
+    for (const item of entry.items) {
       // draft-preview copies duplicate a reader draft: show the content once.
-      if (seen.has(signature)) { seen.get(signature).keys.push(key); continue; }
-      const identity = item.book.identity;
-      const draft = { keys: [key], id: legacyItemKey(signature), bookUid: identity.bookUid ?? null, bookId: identity.bookId,
-        title: item.book.details?.title ?? identity.bookId, book: item.book, completed: !!item.completed,
-        mapped: mapped.map(change => ({ ...change, key: legacyItemKey(signature, 'change', change.sectionIndex, change.proposedText) })),
-        unmappable: unmappable.map(change => ({ ...change, key: legacyItemKey(signature, 'unmappable', change.sectionIndex ?? -1, change.proposed ?? change.proposedText) })),
-        queue: queue.map(report => ({ ...report, key: legacyItemKey(signature, 'report', report.reportId) })) };
+      if (seen.has(item.signature)) { seen.get(item.signature).keys.push(key); continue; }
+      // Copies: the cached summary must not change with what a caller does.
+      const { signature, mapped, unmappable, queue, ...summary } = item;
+      const draft = { ...summary, keys: [key], mapped: mapped.map(change => ({ ...change })),
+        unmappable: unmappable.map(change => ({ ...change })), queue: queue.map(report => ({ ...report })) };
       seen.set(signature, draft); drafts.push(draft);
     }
   }
@@ -1785,22 +1916,26 @@ ${plan.skipped} התאמות בתוך מילים ארוכות יותר (למשל
 const SEND_VISIBILITY_KEY = 'hasPendingCorrections';
 function hasPendingCorrections(state, sessions, activeElsewhere = new Map()) {
   const active = [...sessions.values()].filter(item => !item.ended);
+  // Keys of what each live session shows now, computed once per call.
+  const shown = new Map(active.map(item => [item, new Set(item.snapshot.changes.map(change => changeKey(item.snapshot.bookUid, change)))]));
+  const entryId = (sessionId, draftId, version) => `${sessionId}\u0000${draftId}\u0000${version}`;
   for (const book of state.books.values()) {
+    if (!book.pending.length) continue;
+    const entries = new Map((book.entries ?? []).map(entry => [entryId(entry.sessionId, entry.draftId, entry.version), entry]));
     for (const pending of book.pending) {
-      const entry = book.entries?.find(entry => entry.sessionId === pending.sessionId &&
-        entry.draftId === pending.draftId && entry.version === pending.version);
+      const entry = entries.get(entryId(pending.sessionId, pending.draftId, pending.version));
       const live = active.find(item => item.snapshot.bookUid === book.bookUid &&
         ((pending.sessionId === item.snapshot.sessionId &&
           !(Number.isInteger(entry?.revision) && Number.isInteger(item.snapshot.revision) &&
             item.snapshot.revision < entry.revision)) ||
           (book.inherited?.get(item.snapshot.sessionId)?.has(pending.sectionIndex) &&
            pending.version <= book.inherited.get(item.snapshot.sessionId).get(pending.sectionIndex))));
-      if (!live || live.snapshot.changes.some(change => changeKey(book.bookUid, change) === pending.key)) return true;
+      if (!live || shown.get(live).has(pending.key)) return true;
     }
   }
   for (const item of active) {
     const book = state.books.get(item.snapshot.bookUid);
-    if (item.snapshot.changes.some(change => !book?.resolutions?.has(changeKey(item.snapshot.bookUid, change)))) return true;
+    for (const key of shown.get(item)) if (!book?.resolutions?.has(key)) return true;
   }
   return [...activeElsewhere.values()].some(meta => meta.changeCount > 0);
 }
@@ -2479,11 +2614,12 @@ async function sendItems(bookUid, keys) {
     const saved = await controller.save(live.snapshot.sessionId);
     if (!saved.saved) throw new Error('שמירת התיקונים עדיין לא הושלמה. נסו שוב לאחר שמירת הטיוטה.');
   }
-  let sent = 0, queued = 0, kept = 0, book = null, queue = [];
+  let sent = 0, queued = 0, kept = 0, book = null, queue = [], at = 0;
+  const wanted = new Set(keys);
   // One storage read per batch; re-read only after an ID conflict changed an item.
   const load = async () => {
     state = await store.load(); book = state.books.get(bookUid);
-    queue = (book?.pending ?? []).filter(candidate => keys.includes(candidate.sectionIndex));
+    queue = (book?.pending ?? []).filter(candidate => wanted.has(candidate.sectionIndex)); at = 0;
   };
   await load();
   if (!queue.length) {
@@ -2492,16 +2628,16 @@ async function sendItems(bookUid, keys) {
     return;
   }
   for (;;) {
-    const item = queue.shift();
+    const item = queue[at++];
     if (!item) break;
     const attempt = async freeText => submitItem({ call, store, book, item, freeText });
     const peers = samePeers(book, item);
     if (peers.length > 1 && peers[0] === item && !await confirm('כמה הצעות לאותה פסקה', `לפסקה ${item.sectionIndex + 1} יש ${peers.length} הצעות נפרדות. אם יישלחו בנפרד, אחרי שהאתר יחיל את הראשונה ייתכן שהאחרות יידחו כי נוסח הפסקה השתנה. מומלץ לאחד אותן קודם („איחוד לדיווח אחד”). לשלוח בנפרד בכל זאת?`)) {
-      kept += peers.length; keys = keys.filter(index => index !== item.sectionIndex);
-      queue = queue.filter(other => other.sectionIndex !== item.sectionIndex); continue;
+      kept += peers.length; wanted.delete(item.sectionIndex);
+      queue = queue.slice(at).filter(other => other.sectionIndex !== item.sectionIndex); at = 0; continue;
     }
     if (uncertain(item, bookUid) && !await confirm('תיקון שמצבו בקורא אינו ידוע', `העריכה שבה נוצר התיקון לפסקה ${item.sectionIndex + 1} הסתיימה בלי שהתוסף קיבל את מצבה הסופי. ייתכן שהתיקון בוטל בקורא. לשלוח אותו בכל זאת?`)) {
-      kept++; keys = keys.filter(index => index !== item.sectionIndex); continue;
+      kept++; wanted.delete(item.sectionIndex); continue;
     }
     let result = await attempt(false);
     if (result.status === 'needs_decision') {
@@ -2517,7 +2653,7 @@ async function sendItems(bookUid, keys) {
     if (result.status === 'email_required') throw new Error('לפני השליחה יש לשמור כתובת מייל בהגדרות דיווח השגיאות של אוצריא.');
     if (result.status === 'source_changed') notify(`המקור של פסקה ${item.sectionIndex + 1} השתנה; התיקון לא נשלח ונשמר.`, true);
     if (result.status === 'sent') sent++; else if (result.status === 'queued') queued++; else kept++;
-    if (!['sent', 'queued'].includes(result.status)) keys = keys.filter(index => index !== item.sectionIndex);
+    if (!['sent', 'queued'].includes(result.status)) wanted.delete(item.sectionIndex);
   }
   const parts = [];
   if (sent) parts.push(`${sent} נשלחו דרך אוצריא`); if (queued) parts.push(`${queued} נשמרו בתור של אוצריא וטרם נשלחו לאתר`);
@@ -2529,8 +2665,20 @@ async function sendItems(bookUid, keys) {
 // Several independent proposals for one paragraph (from different editing
 // sessions) are merged into one wording and shown in the reader; once that is
 // saved it replaces them, so the site receives one report for the paragraph.
+// Indexed once per loaded book (each load returns new book objects).
+const peerIndexes = new WeakMap();
+const peerId = item => `${item.sectionIndex}\u0000${item.originalSourceText}`;
 function samePeers(book, item) {
-  return book.pending.filter(other => other.sectionIndex === item.sectionIndex && other.originalSourceText === item.originalSourceText);
+  let index = peerIndexes.get(book);
+  if (!index) {
+    index = new Map();
+    for (const other of book.pending) {
+      if (!index.has(peerId(other))) index.set(peerId(other), []);
+      index.get(peerId(other)).push(other);
+    }
+    peerIndexes.set(book, index);
+  }
+  return index.get(peerId(item)) ?? [];
 }
 async function mergeParagraph(bookUid, items) {
   const live = liveFor(bookUid);
@@ -2581,14 +2729,22 @@ async function migrateLegacy(draft) {
     await controller.save(live.snapshot.sessionId);
     const changes = (await store.load()).books.get(bookUid)?.durableChanges ?? [];
     for (const change of ready) {
-      if (!changes.some(saved => legacyCovered(change, saved))) continue;
+      if (!legacyCovered(change, changes)) continue;
       await store.resolve(bookUid, change.key, 'migrated'); durable++;
     }
   }
   if (durable < ready.length) message(`${ready.length} תיקונים הועברו לקורא; ${ready.length - durable} יסומנו כמועברים רק אחרי שהשמירה תושלם.`, true, 8000);
   else message(`${ready.length} תיקונים הועברו לקורא.${changed.length ? ` בפסקאות ${changed.join(', ')} המקור השתנה; הן נשארות בטיוטה הקודמת להחלטתכם.` : ''}`, changed.length > 0, 8000);
 }
-const legacyCovered = (change, saved) => saved.sectionIndex === change.sectionIndex && saved.originalText === change.originalText && saved.proposedText === change.proposedText;
+// A 0.2.2 change is covered once a saved version contains the same paragraph,
+// source and wording. Indexed once per list of saved changes.
+const legacyId = change => `${change.sectionIndex}\u0000${change.originalText}\u0000${change.proposedText}`;
+const coveredIndexes = new WeakMap();
+function legacyCovered(change, savedChanges) {
+  let index = coveredIndexes.get(savedChanges);
+  if (!index) { index = new Set(savedChanges.map(legacyId)); coveredIndexes.set(savedChanges, index); }
+  return index.has(legacyId(change));
+}
 async function sendLegacyReport(draft, report) {
   await ensureEmail();
   const bookUid = draft.bookUid ?? `legacy:${draft.bookId}`;
@@ -2680,8 +2836,8 @@ function renderBooks() {
         button('שלח הכל', () => sendItems(book.bookUid, book.pending.map(item => item.sectionIndex)), { ghost: false, key: `send:${book.bookUid}`, describe: `שליחת ${book.pending.length} התיקונים של ${book.bookId ?? book.bookUid}` }));
       if (live) {
         // One proposal per paragraph can be shown in the reader at a time.
-        const hidden = book.pending.filter((item, index, all) => !live.snapshot.changes.some(change => change.sectionIndex === item.sectionIndex) &&
-          all.findIndex(other => other.sectionIndex === item.sectionIndex) === index);
+        const shown = new Set(live.snapshot.changes.map(change => change.sectionIndex));
+        const hidden = book.pending.filter(item => !shown.has(item.sectionIndex) && (shown.add(item.sectionIndex), true));
         if (hidden.length) header.append(button('הצג בקורא', () => controller.restore(live.snapshot.sessionId, hidden), { key: `show:${book.bookUid}` }));
       }
       card.append(header);
@@ -2728,7 +2884,7 @@ function renderLegacy() {
     const bookUid = draft.bookUid ?? `legacy:${draft.bookId}`, resolved = state.books.get(bookUid)?.resolutions ?? new Map();
     const card = node('article', 'card'); card.append(node('h3', '', draft.title));
     const durable = state.books.get(bookUid)?.durableChanges ?? [];
-    const mapped = draft.mapped.filter(change => !resolved.has(change.key) && !durable.some(saved => legacyCovered(change, saved)));
+    const mapped = draft.mapped.filter(change => !resolved.has(change.key) && !legacyCovered(change, durable));
     if (mapped.length) {
       const row = node('div', 'row'); row.append(node('span', 'grow', `${mapped.length} תיקונים שאפשר להעביר לקורא`),
         button('העבר לקורא', () => migrateLegacy(draft), { key: `migrate:${draft.id}`, disabled: !draft.bookUid || !liveFor(draft.bookUid), describe: 'העברה לעריכה הפעילה של הספר בקורא' }));

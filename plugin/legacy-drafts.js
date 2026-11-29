@@ -46,35 +46,79 @@ export function legacyParagraphChanges(item) {
   return { mapped: mapped.sort((a, b) => a.sectionIndex - b.sectionIndex), unmappable };
 }
 
+/** Summaries of one stored 0.2.2 key: what the page shows, without the book text. */
+function summarize(saved) {
+  const sessions = saved?.schemaVersion === 2 ? saved.sessions ?? [] : saved?.book ? [saved] : [];
+  const items = [];
+  for (const item of sessions) {
+    if (!item?.book?.identity || typeof item.editedText !== 'string') continue;
+    const queue = (item.queue ?? []).map(report => ({ reportId: report.payload?.report_id ?? report.submission?.reportId ?? null,
+      sent: report.sent === true, sentAt: report.sentAt ?? null, correctionSupported: report.correctionSupported ?? null,
+      reportKind: report.payload?.report_kind ?? null, submission: report.submission ?? null,
+      original: report.submission?.original ?? report.payload?.selected_text ?? '',
+      proposed: report.submission?.proposed ?? report.payload?.correction?.proposed_text ?? '',
+      sectionIndex: report.submission?.sectionIndex ?? report.payload?.location?.line_index ?? null }));
+    const { mapped, unmappable } = item.queue ? { mapped: [], unmappable: [] } : legacyParagraphChanges(item);
+    const signature = reportSha256(JSON.stringify([item.book.identity, item.editedText, item.reportedText ?? null, queue.map(report => [report.reportId, report.sent])]));
+    const identity = item.book.identity;
+    items.push({ signature, id: legacyItemKey(signature), bookUid: identity.bookUid ?? null, bookId: identity.bookId,
+      title: item.book.details?.title ?? identity.bookId, completed: !!item.completed,
+      mapped: mapped.map(change => ({ ...change, key: legacyItemKey(signature, 'change', change.sectionIndex, change.proposedText) })),
+      unmappable: unmappable.map(change => ({ ...change, key: legacyItemKey(signature, 'unmappable', change.sectionIndex ?? -1, change.proposed ?? change.proposedText) })),
+      queue: queue.map(report => ({ ...report, key: legacyItemKey(signature, 'report', report.reportId) })) });
+  }
+  return items;
+}
+
+// 0.2.2 data is never written by this plugin, but an older version in another
+// window still can. A key is summarized again only when its stored index
+// changed; a schema 3 index names immutable book and draft records, so an
+// unchanged index means unchanged content and no book is read or diffed.
+const caches = new WeakMap(); // storage call -> (key -> { stamp, items })
+// A schema 3 index is small and is its own stamp. An older inline index holds
+// the whole book text: it is stamped by its length and two independent 32-bit
+// hashes, so the text is not kept twice and is never diffed again unchanged.
+function stampOf(index) {
+  if (index == null) return null;
+  const text = JSON.stringify(index);
+  if (index.schemaVersion === 3) return text;
+  let a = 0x811c9dc5, b = 5381;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193); b = (Math.imul(b, 33) + c) | 0;
+  }
+  return `${text.length}:${(a >>> 0).toString(36)}:${(b >>> 0).toString(36)}`;
+}
+export const legacyReads = { full: 0 };
+
 export async function readLegacyDrafts(call) {
-  const keys = (await call('storage.list')) ?? [];
+  const keys = ((await call('storage.list')) ?? []).filter(key => LEGACY_INDEX.test(key));
   const drafts = [], seen = new Map(), failures = [];
-  for (const key of keys.filter(key => LEGACY_INDEX.test(key))) {
-    let saved;
+  if (!caches.has(call)) caches.set(call, new Map());
+  const summaries = caches.get(call);
+  for (const key of [...summaries.keys()]) if (!keys.includes(key)) summaries.delete(key);
+  for (const key of keys) {
+    let entry;
     try {
-      // readKey only: this storage object never writes its (unused) indexKey.
-      saved = await createDraftStorage(call, () => { throw new Error('read-only'); },
-        { indexKey: `nc:never-written:${key}`, readKey: key }).read();
+      const index = await call('storage.get', { key });
+      const stamp = stampOf(index);
+      entry = stamp !== null && summaries.get(key)?.stamp === stamp ? summaries.get(key) : null;
+      if (!entry) {
+        legacyReads.full++;
+        // readKey only: this storage object never writes its (unused) indexKey.
+        const saved = index?.schemaVersion === 3 ? await createDraftStorage(call, () => { throw new Error('read-only'); },
+          { indexKey: `nc:never-written:${key}`, readKey: key }).read() : index;
+        entry = { stamp, items: summarize(saved) };
+        if (stamp !== null) summaries.set(key, entry); else summaries.delete(key);
+      }
     } catch (error) { failures.push({ key, message: error.message }); continue; }
-    const sessions = saved?.schemaVersion === 2 ? saved.sessions ?? [] : saved?.book ? [saved] : [];
-    for (const item of sessions) {
-      if (!item?.book?.identity || typeof item.editedText !== 'string') continue;
-      const queue = (item.queue ?? []).map(report => ({ reportId: report.payload?.report_id ?? report.submission?.reportId ?? null,
-        sent: report.sent === true, sentAt: report.sentAt ?? null, correctionSupported: report.correctionSupported ?? null,
-        reportKind: report.payload?.report_kind ?? null, submission: report.submission ?? null,
-        original: report.submission?.original ?? report.payload?.selected_text ?? '',
-        proposed: report.submission?.proposed ?? report.payload?.correction?.proposed_text ?? '',
-        sectionIndex: report.submission?.sectionIndex ?? report.payload?.location?.line_index ?? null }));
-      const { mapped, unmappable } = item.queue ? { mapped: [], unmappable: [] } : legacyParagraphChanges(item);
-      const signature = reportSha256(JSON.stringify([item.book.identity, item.editedText, item.reportedText ?? null, queue.map(report => [report.reportId, report.sent])]));
+    for (const item of entry.items) {
       // draft-preview copies duplicate a reader draft: show the content once.
-      if (seen.has(signature)) { seen.get(signature).keys.push(key); continue; }
-      const identity = item.book.identity;
-      const draft = { keys: [key], id: legacyItemKey(signature), bookUid: identity.bookUid ?? null, bookId: identity.bookId,
-        title: item.book.details?.title ?? identity.bookId, book: item.book, completed: !!item.completed,
-        mapped: mapped.map(change => ({ ...change, key: legacyItemKey(signature, 'change', change.sectionIndex, change.proposedText) })),
-        unmappable: unmappable.map(change => ({ ...change, key: legacyItemKey(signature, 'unmappable', change.sectionIndex ?? -1, change.proposed ?? change.proposedText) })),
-        queue: queue.map(report => ({ ...report, key: legacyItemKey(signature, 'report', report.reportId) })) };
+      if (seen.has(item.signature)) { seen.get(item.signature).keys.push(key); continue; }
+      // Copies: the cached summary must not change with what a caller does.
+      const { signature, mapped, unmappable, queue, ...summary } = item;
+      const draft = { ...summary, keys: [key], mapped: mapped.map(change => ({ ...change })),
+        unmappable: unmappable.map(change => ({ ...change })), queue: queue.map(report => ({ ...report })) };
       seen.set(signature, draft); drafts.push(draft);
     }
   }

@@ -403,11 +403,12 @@ async function sendItems(bookUid, keys) {
     const saved = await controller.save(live.snapshot.sessionId);
     if (!saved.saved) throw new Error('שמירת התיקונים עדיין לא הושלמה. נסו שוב לאחר שמירת הטיוטה.');
   }
-  let sent = 0, queued = 0, kept = 0, book = null, queue = [];
+  let sent = 0, queued = 0, kept = 0, book = null, queue = [], at = 0;
+  const wanted = new Set(keys);
   // One storage read per batch; re-read only after an ID conflict changed an item.
   const load = async () => {
     state = await store.load(); book = state.books.get(bookUid);
-    queue = (book?.pending ?? []).filter(candidate => keys.includes(candidate.sectionIndex));
+    queue = (book?.pending ?? []).filter(candidate => wanted.has(candidate.sectionIndex)); at = 0;
   };
   await load();
   if (!queue.length) {
@@ -416,16 +417,16 @@ async function sendItems(bookUid, keys) {
     return;
   }
   for (;;) {
-    const item = queue.shift();
+    const item = queue[at++];
     if (!item) break;
     const attempt = async freeText => submitItem({ call, store, book, item, freeText });
     const peers = samePeers(book, item);
     if (peers.length > 1 && peers[0] === item && !await confirm('כמה הצעות לאותה פסקה', `לפסקה ${item.sectionIndex + 1} יש ${peers.length} הצעות נפרדות. אם יישלחו בנפרד, אחרי שהאתר יחיל את הראשונה ייתכן שהאחרות יידחו כי נוסח הפסקה השתנה. מומלץ לאחד אותן קודם („איחוד לדיווח אחד”). לשלוח בנפרד בכל זאת?`)) {
-      kept += peers.length; keys = keys.filter(index => index !== item.sectionIndex);
-      queue = queue.filter(other => other.sectionIndex !== item.sectionIndex); continue;
+      kept += peers.length; wanted.delete(item.sectionIndex);
+      queue = queue.slice(at).filter(other => other.sectionIndex !== item.sectionIndex); at = 0; continue;
     }
     if (uncertain(item, bookUid) && !await confirm('תיקון שמצבו בקורא אינו ידוע', `העריכה שבה נוצר התיקון לפסקה ${item.sectionIndex + 1} הסתיימה בלי שהתוסף קיבל את מצבה הסופי. ייתכן שהתיקון בוטל בקורא. לשלוח אותו בכל זאת?`)) {
-      kept++; keys = keys.filter(index => index !== item.sectionIndex); continue;
+      kept++; wanted.delete(item.sectionIndex); continue;
     }
     let result = await attempt(false);
     if (result.status === 'needs_decision') {
@@ -441,7 +442,7 @@ async function sendItems(bookUid, keys) {
     if (result.status === 'email_required') throw new Error('לפני השליחה יש לשמור כתובת מייל בהגדרות דיווח השגיאות של אוצריא.');
     if (result.status === 'source_changed') notify(`המקור של פסקה ${item.sectionIndex + 1} השתנה; התיקון לא נשלח ונשמר.`, true);
     if (result.status === 'sent') sent++; else if (result.status === 'queued') queued++; else kept++;
-    if (!['sent', 'queued'].includes(result.status)) keys = keys.filter(index => index !== item.sectionIndex);
+    if (!['sent', 'queued'].includes(result.status)) wanted.delete(item.sectionIndex);
   }
   const parts = [];
   if (sent) parts.push(`${sent} נשלחו דרך אוצריא`); if (queued) parts.push(`${queued} נשמרו בתור של אוצריא וטרם נשלחו לאתר`);
@@ -453,8 +454,20 @@ async function sendItems(bookUid, keys) {
 // Several independent proposals for one paragraph (from different editing
 // sessions) are merged into one wording and shown in the reader; once that is
 // saved it replaces them, so the site receives one report for the paragraph.
+// Indexed once per loaded book (each load returns new book objects).
+const peerIndexes = new WeakMap();
+const peerId = item => `${item.sectionIndex}\u0000${item.originalSourceText}`;
 function samePeers(book, item) {
-  return book.pending.filter(other => other.sectionIndex === item.sectionIndex && other.originalSourceText === item.originalSourceText);
+  let index = peerIndexes.get(book);
+  if (!index) {
+    index = new Map();
+    for (const other of book.pending) {
+      if (!index.has(peerId(other))) index.set(peerId(other), []);
+      index.get(peerId(other)).push(other);
+    }
+    peerIndexes.set(book, index);
+  }
+  return index.get(peerId(item)) ?? [];
 }
 async function mergeParagraph(bookUid, items) {
   const live = liveFor(bookUid);
@@ -505,14 +518,22 @@ async function migrateLegacy(draft) {
     await controller.save(live.snapshot.sessionId);
     const changes = (await store.load()).books.get(bookUid)?.durableChanges ?? [];
     for (const change of ready) {
-      if (!changes.some(saved => legacyCovered(change, saved))) continue;
+      if (!legacyCovered(change, changes)) continue;
       await store.resolve(bookUid, change.key, 'migrated'); durable++;
     }
   }
   if (durable < ready.length) message(`${ready.length} תיקונים הועברו לקורא; ${ready.length - durable} יסומנו כמועברים רק אחרי שהשמירה תושלם.`, true, 8000);
   else message(`${ready.length} תיקונים הועברו לקורא.${changed.length ? ` בפסקאות ${changed.join(', ')} המקור השתנה; הן נשארות בטיוטה הקודמת להחלטתכם.` : ''}`, changed.length > 0, 8000);
 }
-const legacyCovered = (change, saved) => saved.sectionIndex === change.sectionIndex && saved.originalText === change.originalText && saved.proposedText === change.proposedText;
+// A 0.2.2 change is covered once a saved version contains the same paragraph,
+// source and wording. Indexed once per list of saved changes.
+const legacyId = change => `${change.sectionIndex}\u0000${change.originalText}\u0000${change.proposedText}`;
+const coveredIndexes = new WeakMap();
+function legacyCovered(change, savedChanges) {
+  let index = coveredIndexes.get(savedChanges);
+  if (!index) { index = new Set(savedChanges.map(legacyId)); coveredIndexes.set(savedChanges, index); }
+  return index.has(legacyId(change));
+}
 async function sendLegacyReport(draft, report) {
   await ensureEmail();
   const bookUid = draft.bookUid ?? `legacy:${draft.bookId}`;
@@ -604,8 +625,8 @@ function renderBooks() {
         button('שלח הכל', () => sendItems(book.bookUid, book.pending.map(item => item.sectionIndex)), { ghost: false, key: `send:${book.bookUid}`, describe: `שליחת ${book.pending.length} התיקונים של ${book.bookId ?? book.bookUid}` }));
       if (live) {
         // One proposal per paragraph can be shown in the reader at a time.
-        const hidden = book.pending.filter((item, index, all) => !live.snapshot.changes.some(change => change.sectionIndex === item.sectionIndex) &&
-          all.findIndex(other => other.sectionIndex === item.sectionIndex) === index);
+        const shown = new Set(live.snapshot.changes.map(change => change.sectionIndex));
+        const hidden = book.pending.filter(item => !shown.has(item.sectionIndex) && (shown.add(item.sectionIndex), true));
         if (hidden.length) header.append(button('הצג בקורא', () => controller.restore(live.snapshot.sessionId, hidden), { key: `show:${book.bookUid}` }));
       }
       card.append(header);
@@ -652,7 +673,7 @@ function renderLegacy() {
     const bookUid = draft.bookUid ?? `legacy:${draft.bookId}`, resolved = state.books.get(bookUid)?.resolutions ?? new Map();
     const card = node('article', 'card'); card.append(node('h3', '', draft.title));
     const durable = state.books.get(bookUid)?.durableChanges ?? [];
-    const mapped = draft.mapped.filter(change => !resolved.has(change.key) && !durable.some(saved => legacyCovered(change, saved)));
+    const mapped = draft.mapped.filter(change => !resolved.has(change.key) && !legacyCovered(change, durable));
     if (mapped.length) {
       const row = node('div', 'row'); row.append(node('span', 'grow', `${mapped.length} תיקונים שאפשר להעביר לקורא`),
         button('העבר לקורא', () => migrateLegacy(draft), { key: `migrate:${draft.id}`, disabled: !draft.bookUid || !liveFor(draft.bookUid), describe: 'העברה לעריכה הפעילה של הספר בקורא' }));

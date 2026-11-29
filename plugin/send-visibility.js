@@ -3,22 +3,26 @@ import { changeKey } from './correction-store.js';
 export const SEND_VISIBILITY_KEY = 'hasPendingCorrections';
 export function hasPendingCorrections(state, sessions, activeElsewhere = new Map()) {
   const active = [...sessions.values()].filter(item => !item.ended);
+  // Keys of what each live session shows now, computed once per call.
+  const shown = new Map(active.map(item => [item, new Set(item.snapshot.changes.map(change => changeKey(item.snapshot.bookUid, change)))]));
+  const entryId = (sessionId, draftId, version) => `${sessionId}\u0000${draftId}\u0000${version}`;
   for (const book of state.books.values()) {
+    if (!book.pending.length) continue;
+    const entries = new Map((book.entries ?? []).map(entry => [entryId(entry.sessionId, entry.draftId, entry.version), entry]));
     for (const pending of book.pending) {
-      const entry = book.entries?.find(entry => entry.sessionId === pending.sessionId &&
-        entry.draftId === pending.draftId && entry.version === pending.version);
+      const entry = entries.get(entryId(pending.sessionId, pending.draftId, pending.version));
       const live = active.find(item => item.snapshot.bookUid === book.bookUid &&
         ((pending.sessionId === item.snapshot.sessionId &&
           !(Number.isInteger(entry?.revision) && Number.isInteger(item.snapshot.revision) &&
             item.snapshot.revision < entry.revision)) ||
           (book.inherited?.get(item.snapshot.sessionId)?.has(pending.sectionIndex) &&
            pending.version <= book.inherited.get(item.snapshot.sessionId).get(pending.sectionIndex))));
-      if (!live || live.snapshot.changes.some(change => changeKey(book.bookUid, change) === pending.key)) return true;
+      if (!live || shown.get(live).has(pending.key)) return true;
     }
   }
   for (const item of active) {
     const book = state.books.get(item.snapshot.bookUid);
-    if (item.snapshot.changes.some(change => !book?.resolutions?.has(changeKey(item.snapshot.bookUid, change)))) return true;
+    for (const key of shown.get(item)) if (!book?.resolutions?.has(key)) return true;
   }
   return [...activeElsewhere.values()].some(meta => meta.changeCount > 0);
 }
