@@ -130,6 +130,8 @@ test('sending from the page uses requireTextCorrection and shows queued honestly
   const [submission] = host.submissions.values();
   assert.equal(submission.params.requireTextCorrection, true);
   assert.match(page.el('status').textContent, /בתור של אוצריא וטרם נשלחו לאתר/);
+  // The history screen is built when it is opened, not while it is hidden.
+  page.el('nav-history').click();
   await waitFor(() => /טרם נשלח לאתר/.test(page.el('history-list').allText), 'queued history');
   // Otzaria's own queue sends it later; the label follows when the page is resumed.
   host.deliverQueue();

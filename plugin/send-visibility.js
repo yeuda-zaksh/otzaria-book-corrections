@@ -23,15 +23,22 @@ export function hasPendingCorrections(state, sessions, activeElsewhere = new Map
   return [...activeElsewhere.values()].some(meta => meta.changeCount > 0);
 }
 export function createSendVisibility(call) {
-  let queue = Promise.resolve();
-  return { sync(state, sessions, activeElsewhere) {
-    const visible = hasPendingCorrections(state, sessions, activeElsewhere);
-    queue = queue.catch(() => {}).then(async () => {
-      if (await call('storage.get', { key: SEND_VISIBILITY_KEY }) !== visible) {
-        await call('storage.set', { key: SEND_VISIBILITY_KEY, value: visible });
+  // One active write at a time and only the latest wanted value: intermediate
+  // values requested during slow I/O are never written.
+  let wanted, running = null;
+  async function drain() {
+    try {
+      for (;;) {
+        const value = wanted;
+        if (await call('storage.get', { key: SEND_VISIBILITY_KEY }) !== value) {
+          await call('storage.set', { key: SEND_VISIBILITY_KEY, value });
+        }
+        if (wanted === value) return value;
       }
-      return visible;
-    });
-    return queue;
+    } finally { running = null; }
+  }
+  return { sync(state, sessions, activeElsewhere) {
+    wanted = hasPendingCorrections(state, sessions, activeElsewhere);
+    return running ??= drain();
   } };
 }

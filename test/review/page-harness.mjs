@@ -27,7 +27,7 @@ const strip = line => line.replace(/<[^>]*>/g, '');
 async function plugin({ host, storage, confirm = true, boot = {}, permissions = ['reader.local_edit'], autoBoot = true, sdkOverrides = {} }) {
   const bundle = await build();
   const elements = new Map(), listeners = new Map(), rpcCalls = [];
-  let booted = false;
+  let booted = false, created = 0;
   const el = id => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); };
   const contract = host.instance(storage);
   const extra = {
@@ -68,11 +68,11 @@ async function plugin({ host, storage, confirm = true, boot = {}, permissions = 
   runInNewContext(bundle, {
     window: { Otzaria: sdk }, crypto: webcrypto, TextEncoder, console, queueMicrotask, setTimeout, clearTimeout, DOMParser,
     CSS: { escape: value => value },
-    document: { getElementById: el, createElement: tag => new Element(tag), querySelector: () => null, activeElement: null,
+    document: { getElementById: el, createElement: tag => { created++; return new Element(tag); },querySelector: () => null, activeElement: null,
       documentElement: { style: { setProperty() {} } } }
   }, { filename: 'app.bundle.js' });
   const start = () => { booted = true; listeners.get('plugin.boot')(boot); }; if (autoBoot) start();
-  return { el, listeners, start, rpcCalls, emit: (name, payload) => listeners.get(name)(payload) };
+  return { el, listeners, start, rpcCalls, get created() { return created; }, emit: (name, payload) => listeners.get(name)(payload) };
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function waitFor(predicate, label) {

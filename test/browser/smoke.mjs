@@ -241,6 +241,9 @@ assert.equal(await evaluate("[...host.sessions.values()][0].changes.some(c => c.
 
 // Send everything with the mouse; history shows the delivery honestly.
 await click('[data-focus-key^="send:id"]');
+await waitFor("/נשלחו דרך אוצריא/.test(document.getElementById('status').textContent)", 'send summary');
+// The history screen is built when it is opened, not while it is hidden.
+await click('#nav-history');
 await waitFor("/השליחה דרך אוצריא הושלמה — סטטוס הטיפול באתר אינו ידוע/.test(document.getElementById('history-list').textContent)", 'history updated');
 const sent = await evaluate("({ count: host.submissions.size, structured: [...host.submissions.values()].every(s => s.params.requireTextCorrection === true), history: document.getElementById('history-list').textContent })");
 assert.equal(sent.structured, true);
@@ -249,7 +252,7 @@ assert.match(sent.history, /השליחה דרך אוצריא הושלמה — ס
 assert.doesNotMatch(sent.history, /התקבל באתר|אושר באתר/);
 assert.equal(await evaluate("JSON.stringify([...storage.data].filter(([k]) => legacyKeys.includes(k))) === legacyBefore"), true, '0.2.2 keys still untouched');
 assert.equal(await evaluate("[...host.submissions.values()].some(s => s.params.reportId === 'legacy-sent-1')"), false, 'sent 0.2.2 report not resubmitted');
-await waitFor("/נשלחו דרך אוצריא/.test(document.getElementById('status').textContent)", 'send summary');
+await click('#nav-work');
 
 // The delivery wording in both modes, switching back and forth.
 const wording = /השליחה דרך אוצריא הושלמה — סטטוס הטיפול באתר אינו ידוע/, legacyWording = /נשלח בגרסה הקודמת — סטטוס הטיפול באתר אינו ידוע/;
@@ -352,6 +355,8 @@ async function openWith(entries, reload) {
   await (reload ? call('Page.reload') : call('Page.navigate', { url: `${pathToFileURL(resolve('plugin/index.html')).href}?history` }));
   await waitFor("!window.stale && typeof mockHandlers['plugin.boot'] === 'function'", 'reloaded');
   await evaluate("booted = true; mockHandlers['plugin.boot']({ theme })");
+  // The history screen is built when it is opened, not while it is hidden.
+  await click('#nav-history');
   await waitFor("/bc-saved-history/.test(document.getElementById('history-list').textContent)", 'saved history rendered');
   const view = await evaluate(`({ history: document.getElementById('history-list').textContent, record: JSON.stringify(storage.data.get(${JSON.stringify(savedKey)})),
     submitted: rpc.some(entry => entry.method === 'feedback.submitBookCorrection') || host.submissions.size > 0, read: rpc.some(entry => entry.method === 'storage.list'), storage: [...storage.data] })`);
@@ -360,6 +365,7 @@ async function openWith(entries, reload) {
   assert.doesNotMatch(view.history, /התקבל באתר|אושר באתר/);
   assert.equal(view.record, JSON.stringify(savedRecord), 'stored record not rewritten');
   assert.equal(view.submitted, false, 'history never submits');
+  await click('#nav-work');
   return view.storage;
 }
 const kept = await openWith([...seed.data], false);

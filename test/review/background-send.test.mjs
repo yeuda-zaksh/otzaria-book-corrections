@@ -96,7 +96,9 @@ test('QA: plugin storage failure prevents submission and preserves the native dr
   const host = createFakeOtzaria(), storage = createStorage();
   const page = await plugin({ host, storage, boot: background });
   const session = await editInReader(page, host, [[0, 'טיוטה שלא נשלחה']]);
-  await waitFor(() => /פסקאות מתוקנות/.test(page.el('live-list').allText), 'live snapshot loaded');
+  // A background instance builds no views; wait for its snapshot read instead.
+  await waitFor(() => page.rpcCalls.some(c => c.method === 'reader.getCorrectionSession' && c.args.sessionId === session.sessionId), 'live snapshot loaded');
+  await new Promise(resolve => setTimeout(resolve, 50));
   storage.failSet = true;
   send(page, { bookUid: 'id:1' });
   await waitFor(() => host.shownErrors?.length, 'storage error surfaced to reader');

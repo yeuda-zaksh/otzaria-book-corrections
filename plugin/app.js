@@ -15,7 +15,7 @@ import { queuedReports, refreshQueuedStatuses } from './queued-status.js';
 const el = id => document.getElementById(id), host = window.Otzaria;
 let diagnostics;
 const rawCall = host ? createRpcCall(host, { onRetry: data => diagnostics?.record('rpc.retry', data) }) : async () => { throw new Error('יש לפתוח את התוסף מתוך אוצריא.'); };
-diagnostics = createDiagnostics(rawCall);
+diagnostics = createDiagnostics(rawCall, { deferMaintenance: true });
 const call = diagnostics.wrap(rawCall);
 const store = createCorrectionStore(call);
 let state = { books: new Map() }, legacy = { drafts: [], failures: [] }, legacyHistory = [], openTabs = [];
@@ -27,13 +27,20 @@ const mainScreens = ['work', 'history', 'settings'];
 let currentScreen = 'work', lastMainScreen = 'work', reporterHasEmail = null;
 const screenScroll = new Map();
 const renderedGroups = new Map();
-let buildingActions = null, legacySignature = '', replaceOptions = '', renderedReplacePlan;
+let buildingActions = null, legacySignature = '', legacyGeneration = 0,replaceOptions = '', renderedReplacePlan;
 // Pending proposals are marked green in the reader (a setting, on by default).
 const marks = createReaderMarks(call);
 const sendVisibility = createSendVisibility(call);
 const replacementBooks = createReplacementBookLoader(call);
 let replacePlan = null, replaceNotice = '';
 let marksOn = true, highlightGranted = true, refCheck = 0, queuedCheck = 0, queuedUnsupported = false;
+// Queued reports: derived once per loaded state, one round at a time, rounds
+// advance through the list, and a report not yet confirmed waits before it is
+// asked about again.
+let queuedFor = null, queuedList = [], queuedRound = null, queuedCursor = 0, queuedTimer = null;
+const queuedBackoff = new Map();
+// Views are built only when a page shows them; a background instance builds none.
+let renderDeferred = false;
 const reasons = {
   source_changed: 'המקור השתנה מאז התיקון', not_found: 'הפסקה אינה קיימת עוד בספר',
   invalid: 'הנתונים פגומים או שההצעה אינה נתמכת', displaced: 'עריכה שלא נשמרה בחלון שאיבד את הבעלות על הספר',
@@ -108,6 +115,7 @@ function showScreen(name, focus = false) {
     tab.setAttribute('aria-selected', String(screen === name));
     tab.tabIndex = screen === name || (!mainScreens.includes(name) && screen === lastMainScreen) ? 0 : -1;
   }
+  render();
   el('panel').scrollTop = screenScroll.get(name) ?? 0;
   if (focus && mainScreens.includes(name)) el(`nav-${name}`).focus();
   if (name === 'report') afterBoot(async () => {
@@ -201,7 +209,9 @@ ${plan.skipped} התאמות בתוך מילים ארוכות יותר (למשל
 // One user operation at a time in this page; session operations are also
 // serialized inside the controller.
 let operations = Promise.resolve();
-function run(action) {
+// `reload`: 'state' (default) re-reads the corrections, 'all' also the
+// read-only drafts of earlier versions, 'none' nothing (views, logs, reports).
+function run(action, { reload: scope = 'state' } = {}) {
   operations = operations.then(async () => {
     busy = true; render();
     const began = Date.now();
@@ -209,7 +219,7 @@ function run(action) {
     try { await action(); diagnostics.record('operation.ok', { durationMs: Date.now() - began }); }
     catch (error) { diagnostics.error('operation.error', error); notify(errorText(error), true); }
     finally {
-      await reload().catch(error => { diagnostics.error('reload.error', error); message(error.message, true); });
+      if (scope !== 'none') await reload({ legacy: scope === 'all' }).catch(error => { diagnostics.error('reload.error', error); message(error.message, true); });
       busy = false; render(); diagnostics.flush();
     }
   });
@@ -226,22 +236,30 @@ const controller = createSessionController({ call, store, onChange: () => { relo
   } });
 const readerReplacement = createReaderReplacement({ call, controller, loader: replacementBooks, confirm, notify });
 // Coalesced, but a request during a read always causes a fresh read after it.
-let reloading = null, reloadAgain = false;
-async function reload() {
+// Drafts of earlier versions are read-only here: they are re-read at boot, on
+// resume, on an explicit refresh or after another instance changed something,
+// never on every editing event. A background instance shows none of them.
+let reloading = null, reloadAgain = false, reloadLegacy = false;
+async function reload({ legacy: withLegacy = false } = {}) {
+  if (withLegacy) reloadLegacy = true;
   if (reloading) { reloadAgain = true; return reloading; }
   reloading = (async () => {
     try {
       do {
         reloadAgain = false;
         state = await store.load();
-        legacy = await readLegacyDrafts(call);
-        legacyHistory = await readLegacyHistory(call).catch(() => []);
-        legacySignature = JSON.stringify([legacy, legacyHistory]);
+        if (reloadLegacy && !background) {
+          reloadLegacy = false;
+          legacy = await readLegacyDrafts(call);
+          legacyHistory = await readLegacyHistory(call).catch(() => []);
+          legacySignature = `${++legacyGeneration}`;
+        }
       } while (reloadAgain);
     } finally { reloading = null; }
     scheduleRender();
     sendVisibility.sync(state, controller.sessions, controller.activeElsewhere).catch(error => message(`לא ניתן לעדכן את סמל השליחה: ${error.message}`, true));
     syncMarks();
+    scheduleQueued();
   })();
   return reloading;
 }
@@ -264,19 +282,35 @@ async function checkMarks() {
   if (!await marks.outdated()) return;
   marksOn = await marksEnabled(call);
   if (!marksOn) await marks.clearAll();
-  await reload();
+  await reload({ legacy: true });
 }
 // A report Otzaria queued while offline is sent later by Otzaria's own queue,
 // without telling the plugin: ask the host now and then and upgrade the label.
-async function refreshQueued() {
-  const now = Date.now();
-  if (queuedUnsupported || now - queuedCheck < 30000 || !queuedReports(state).length) return;
-  queuedCheck = now;
-  const result = await refreshQueuedStatuses({ call, store, state });
-  if (!result.supported) { queuedUnsupported = true; return; }
-  if (!result.sent) return;
-  await reload();
-  message(result.sent === 1 ? 'דיווח שהמתין בתור של אוצריא נשלח.' : `${result.sent} דיווחים שהמתינו בתור של אוצריא נשלחו.`, false, 6000);
+function queued() {
+  if (queuedFor !== state) { queuedFor = state; queuedList = queuedReports(state); }
+  return queuedList;
+}
+function refreshQueued() {
+  if (queuedRound) return queuedRound;
+  if (queuedUnsupported || Date.now() - queuedCheck < 30000 || !queued().length) return Promise.resolve();
+  queuedCheck = Date.now();
+  queuedRound = (async () => {
+    const result = await refreshQueuedStatuses({ call, store, state, queue: queued(), cursor: queuedCursor, backoff: queuedBackoff });
+    queuedCursor = result.cursor ?? 0;
+    if (!result.supported) { queuedUnsupported = true; return; }
+    if (!result.sent) return;
+    await reload();
+    message(result.sent === 1 ? 'דיווח שהמתין בתור של אוצריא נשלח.' : `${result.sent} דיווחים שהמתינו בתור של אוצריא נשלחו.`, false, 6000);
+  })().finally(() => { queuedRound = null; scheduleQueued(); });
+  return queuedRound;
+}
+// A visible page checks once a minute, and only while a report is queued.
+function scheduleQueued() {
+  const wanted = !!host && !background && !queuedUnsupported && queued().length > 0 && typeof setInterval === 'function';
+  if (wanted && queuedTimer === null) queuedTimer = setInterval(() => {
+    if (document.visibilityState !== 'hidden') afterBoot(refreshQueued).catch(error => diagnostics.error('queued.error', error));
+  }, 60000);
+  if (!wanted && queuedTimer !== null) { clearInterval(queuedTimer); queuedTimer = null; }
 }
 async function refreshTabs() {
   const current = await call('reader.getCurrentState').catch(() => null);
@@ -698,15 +732,22 @@ function renderControls() {
   el('refresh').disabled = busy;
 }
 function render() {
+  if (background) return;
+  if (document.visibilityState === 'hidden') { renderDeferred = true; return; }
+  renderDeferred = false;
   const focused = document.activeElement?.dataset?.focusKey;
+  const shown = mainScreens.includes(currentScreen) ? currentScreen : lastMainScreen;
   const liveKey = JSON.stringify([[...controller.sessions.values()].map(item => [item.ended, item.saved, item.reason, item.error,
     item.snapshot.sessionId, item.snapshot.revision, item.snapshot.draft?.version, item.snapshot.draft?.persisted,
     item.snapshot.draft?.displaced, item.snapshot.draft?.error, item.snapshot.changes.length]),
     [...controller.activeElsewhere.values()], openTabs]);
-  renderGroup('live', liveKey, renderLive);
-  renderGroup('books', `${state.fingerprint ?? ''}:${liveKey}`, renderBooks);
-  renderGroup('legacy', `${state.fingerprint ?? ''}:${liveKey}:${legacySignature}`, renderLegacy);
-  renderGroup('history', `${state.historyFingerprint ?? ''}:${legacySignature}`, renderHistory);
+  // Hidden screens keep their old signature and are rebuilt when opened.
+  if (shown === 'work') {
+    renderGroup('live', liveKey, renderLive);
+    renderGroup('books', `${state.fingerprint ?? ''}:${liveKey}`, renderBooks);
+    renderGroup('legacy', `${state.fingerprint ?? ''}:${liveKey}:${legacySignature}`, renderLegacy);
+  }
+  if (shown === 'history') renderGroup('history', `${state.historyFingerprint ?? ''}:${legacySignature}`, renderHistory);
   renderControls();
   if (focused) (document.querySelector(`[data-focus-key="${CSS.escape(focused)}"]`) ?? el('refresh')).focus({ preventScroll: true });
 }
@@ -733,7 +774,7 @@ async function initializePage(boot) {
   } else if (Array.isArray(permissions) && !background && !permissions.includes('app.run_on_startup')) {
     message('כדי ש„תיקון הספר בקורא” יפתח את העריכה בלי לעבור לדף התוסף, אשרו לתוסף בניהול התוספים את ההרשאה להפעלה ברקע.');
   }
-  await reload();
+  await reload({ legacy: true });
   refreshQueued().catch(error => diagnostics.error('queued.error', error));
   await refreshTabs();
   const report = await controller.recoverOrphans().catch(error => { message(errorText(error), true); return null; });
@@ -761,7 +802,7 @@ el('nav-report').addEventListener('click', () => {
 });
 el('report-back').addEventListener('click', () => showScreen(lastMainScreen, true));
 el('report-details').addEventListener('input', () => { if (currentScreen === 'report') message(); renderReport(); });
-el('report-send').addEventListener('click', () => { afterBoot(() => run(reportToDeveloper)).catch(error => notify(errorText(error), true)); });
+el('report-send').addEventListener('click', () => { afterBoot(() => run(reportToDeveloper, { reload: 'none' })).catch(error => notify(errorText(error), true)); });
 el('report-logs').addEventListener('click', () => afterBoot(() => run(async () => {
   const files = await diagnostics.files();
   el('log-file').replaceChildren();
@@ -771,24 +812,26 @@ el('report-logs').addEventListener('click', () => afterBoot(() => run(async () =
   el('log-folder-status').textContent = files.length ? `${files.length} קובצי לוג זמינים בתיקייה.` : 'קובצי הלוג אינם זמינים כרגע. מוצג עותק האבחון השמור בתוסף.';
   el('log-content').value = await diagnostics.exportText();
   showScreen('logs'); el('log-content').focus();
-})).catch(error => notify(errorText(error), true)));
+}, { reload: 'none' })).catch(error => notify(errorText(error), true)));
 el('log-file').addEventListener('change', () => afterBoot(() => run(async () => {
   el('log-content').value = el('log-file').value ? await diagnostics.readFile(el('log-file').value) : await diagnostics.exportText();
-})).catch(error => notify(errorText(error), true)));
+}, { reload: 'none' })).catch(error => notify(errorText(error), true)));
 el('logs-back').addEventListener('click', () => { showScreen('report'); el('report-logs').focus(); });
 for (const id of ['replace-query', 'replace-with']) el(id).addEventListener('input', () => invalidateReplacement());
 for (const id of ['replace-session', 'replace-whole-words']) el(id).addEventListener('change', () => invalidateReplacement());
 el('replace-preview').addEventListener('click', () => { afterBoot(() => run(previewReplacement)).catch(error => notify(errorText(error), true)); });
 el('replace-apply').addEventListener('click', () => { afterBoot(() => run(applyReplacement)).catch(error => notify(errorText(error), true)); });
 el('replace-back').addEventListener('click', () => showScreen('work', true));
-el('refresh').addEventListener('click', () => { afterBoot(() => run(async () => { await refreshTabs(); await controller.recoverOrphans(); })).catch(error => notify(errorText(error), true)); });
+el('refresh').addEventListener('click', () => { afterBoot(() => run(async () => { await refreshTabs(); await controller.recoverOrphans(); }, { reload: 'all' })).catch(error => notify(errorText(error), true)); });
 el('embedded-native').addEventListener('click', () => run(async () => {
   await call('reader.setDefaultTextReader', { enabled: false }).catch(() => {});
   if (embedded) await call('reader.openBook', { bookId: embedded.bookId, ...(embedded.id != null ? { id: embedded.id } : {}), index: embedded.currentIndex ?? 0, reader: 'native' });
 }));
 if (host) {
   const onHost = (name, handler) => host.on(name, event => {
-    diagnostics.record('host.event', { name, revision: event?.revision, sectionIndex: event?.sectionIndex, reason: event?.reason });
+    // Reading moves the reference constantly: counted, not logged one by one.
+    if (name === 'reader.current_ref_changed') diagnostics.count(`host.${name}`);
+    else diagnostics.record('host.event', { name, revision: event?.revision, sectionIndex: event?.sectionIndex, reason: event?.reason });
     return handler(event);
   });
   onHost('theme.changed', applyTheme);
@@ -798,7 +841,7 @@ if (host) {
   onHost('reader.correctionSessionChanged', event => { afterBoot(() => controller.changed(event)).catch(error => { diagnostics.error('session.error', error); message(errorText(error), true); }); });
   onHost('reader.correctionSessionEnded', event => { afterBoot(() => controller.ended(event)).catch(error => { diagnostics.error('session.error', error); message(errorText(error), true); }); });
   onHost('reader.current_ref_changed', () => { afterBoot(checkMarks).catch(error => diagnostics.error('marks.error', error)); afterBoot(refreshQueued).catch(error => diagnostics.error('queued.error', error)); });
-  onHost('plugin.resumed', () => { afterBoot(() => run(refreshTabs)).catch(error => diagnostics.error('resume.error', error)); afterBoot(refreshQueued).catch(error => diagnostics.error('queued.error', error)); });
+  onHost('plugin.resumed', () => { afterBoot(() => run(refreshTabs, { reload: 'all' })).catch(error => diagnostics.error('resume.error', error)); afterBoot(refreshQueued).catch(error => diagnostics.error('queued.error', error)); });
   onHost('search.fieldAction.invoked', event => { afterBoot(() => run(() => readerReplacement.invoked(event))).catch(error => notify(errorText(error), true)); });
   onHost('search.fieldAction.stopRequested', event => { afterBoot(() => readerReplacement.stop(event)).catch(error => notify(errorText(error), true)); });
   onHost('search.fieldAction.ended', event => readerReplacement.ended(event));
@@ -809,8 +852,9 @@ window.addEventListener?.('error', event => { diagnostics.error('javascript.erro
 window.addEventListener?.('unhandledrejection', event => { diagnostics.error('promise.error', event.reason); diagnostics.flush(); });
 document.addEventListener?.('visibilitychange', () => {
   if (document.visibilityState === 'hidden') diagnostics.flush();
-  else if (host) afterBoot(refreshQueued).catch(error => diagnostics.error('queued.error', error));
+  else {
+    if (renderDeferred) render();
+    if (host) afterBoot(refreshQueued).catch(error => diagnostics.error('queued.error', error));
+  }
 });
 window.addEventListener?.('focus', () => { if (host) afterBoot(refreshQueued).catch(error => diagnostics.error('queued.error', error)); });
-// A visible page also checks once a minute while a report is still queued.
-if (host && typeof setInterval === 'function') setInterval(() => { if (document.visibilityState === 'visible') afterBoot(refreshQueued).catch(error => diagnostics.error('queued.error', error)); }, 60000);

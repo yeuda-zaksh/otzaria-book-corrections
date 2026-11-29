@@ -199,9 +199,12 @@ test('page: history survives compaction and a reload', async () => {
   const session = await editInReader(page, host, [[2, 'דלת!']]);
   page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
   await clickWhenReady(page, 'book-list', 'שלח הכל');
+  // The history screen is built when it is opened, not while it is hidden.
+  page.el('nav-history').click();
   await waitFor(() => /דלת!/.test(page.el('history-list').allText), 'history');
   await waitFor(() => ![...storage.data.keys()].some(key => key.startsWith('nc:e:')), 'compacted');
   const reloaded = await plugin({ host, storage });
+  reloaded.el('nav-history').click();
   await waitFor(() => /דלת!/.test(reloaded.el('history-list').allText), 'history after reload');
 });
 

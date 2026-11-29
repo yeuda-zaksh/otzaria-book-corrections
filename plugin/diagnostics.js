@@ -5,11 +5,13 @@ export const LOG_PREFIX = 'logs:v1:';
 export function createDiagnostics(rawCall, { now = () => Date.now(),
   id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
   schedule = (fn, ms) => setTimeout(fn, ms), cancel = handle => clearTimeout(handle),
-  maxEntries = 250, maxInstances = 6 } = {}) {
+  maxEntries = 250, maxInstances = 6, deferMaintenance = false, maintenanceDelay = 5000 } = {}) {
   id = typeof id === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(id) ? id : 'runtime';
   const key = LOG_PREFIX + id;
   const entries = [], counters = new Map();
   let started = false, timer = null, writing = Promise.resolve(), sequence = 0, persistenceFailed = false, filesAvailable = true;
+  // Bumped by every recorded event; a flush whose version is already stored writes nothing.
+  let version = 0, storedVersion = -1;
   const validTime = value => Number.isFinite(value) && Math.abs(value) <= 8640000000000000;
   const token = value => typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,100}$/.test(value) ? value : undefined;
   const fields = new Set(['method', 'request', 'attempt', 'code', 'name', 'status', 'durationMs', 'delayMs',
@@ -29,6 +31,7 @@ export function createDiagnostics(rawCall, { now = () => Date.now(),
   }
   function add(event, data, persist = true) {
     entries.push({ at: now(), event: token(event) ?? 'unknown', ...clean(data) });
+    version++;
     while (entries.length > maxEntries) {
       const isError = e => /error|failed/.test(e.event);
       const keepErrors = entries.filter(isError).length <= Math.min(20, maxEntries);
@@ -67,6 +70,15 @@ export function createDiagnostics(rawCall, { now = () => Date.now(),
     async start() {
       if (started) return;
       started = true;
+      // Old runs are pruned at low priority when asked, so a slow log folder
+      // never delays the first user action.
+      if (deferMaintenance) schedule(() => { api.maintain(); }, maintenanceDelay);
+      else await api.maintain();
+      add('runtime.start', { success: !persistenceFailed });
+      await api.flush();
+    },
+    /** Remove log runs beyond the retention limit (storage and file mirror). */
+    async maintain() {
       try {
         const listed = await rawCall('storage.list');
         const keys = (Array.isArray(listed) ? listed : []).filter(k => typeof k === 'string' && k.startsWith(LOG_PREFIX) && k !== key);
@@ -91,8 +103,11 @@ export function createDiagnostics(rawCall, { now = () => Date.now(),
         previous.sort((a, b) => (Date.parse(b.modified) || 0) - (Date.parse(a.modified) || 0));
         for (const file of previous.slice(maxInstances - 1)) await rawCall('fs.deleteEntry', { path: file.path });
       } catch { /* Folder may not exist until the first flush. */ }
-      add('runtime.start', { success: !persistenceFailed });
-      await api.flush();
+    },
+    /** Counts a high-frequency event without a log entry or a write. */
+    count(name) {
+      const safe = token(name) ?? 'unknown';
+      if (counters.has(safe) || counters.size < 100) counters.set(safe, (counters.get(safe) ?? 0) + 1);
     },
     wrap(invoke) {
       return async (method, args = {}, options) => {
@@ -122,6 +137,9 @@ export function createDiagnostics(rawCall, { now = () => Date.now(),
       // Take the snapshot when the serialized write runs, so an older flush
       // can never overwrite a newer one. Logging failures never break editing.
       writing = writing.then(async () => {
+        // Many queued flushes with no new event in between write only once.
+        if (version === storedVersion) return;
+        storedVersion = version;
         const value = { schema: 1, id, updatedAt: now(), entries: [...entries], counters: Object.fromEntries(counters) };
         try {
           await rawCall('storage.set', { key, value });

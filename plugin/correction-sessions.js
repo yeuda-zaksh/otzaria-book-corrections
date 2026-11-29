@@ -29,6 +29,17 @@ export function createSessionController({ call, store, onChange = () => {}, onNo
     sessions.set(snapshot.sessionId, next);
     return next;
   }
+  // A session whose final version is durably stored needs no snapshot: its
+  // paragraphs, drafts and closures are released. The tombstone only keeps a
+  // late or duplicate event for it from reviving the session.
+  function settle(sessionId, saved) {
+    const item = sessions.get(sessionId);
+    if (!item) return;
+    item.saved = saved;
+    if (!saved) return;
+    const { bookUid, bookId, tabId, revision } = item.snapshot ?? {};
+    item.snapshot = { sessionId, bookUid, bookId, tabId, revision, changes: [], released: true };
+  }
   async function acknowledge(draftId, version) {
     try {
       const result = await call('reader.acknowledgeCorrectionDraft', { draftId, version });
@@ -100,7 +111,7 @@ export function createSessionController({ call, store, onChange = () => {}, onNo
         try {
           await store.recordFinal(snapshot, event.reason ?? null);
           const result = await keep(snapshot);
-          sessions.get(snapshot.sessionId).saved = result.saved;
+          settle(snapshot.sessionId, result.saved);
           if (!result.saved) onNotice('pending-save', snapshot);
         } catch (error) {
           sessions.get(snapshot.sessionId).error = error.message;
@@ -123,7 +134,7 @@ export function createSessionController({ call, store, onChange = () => {}, onNo
         track(ended, { ended: true, reason: 'explicit' });
         await store.recordFinal(ended, 'explicit');
         const result = await keep(ended);
-        sessions.get(sessionId).saved = result.saved;
+        settle(sessionId, result.saved);
         onChange();
         return { snapshot: ended, ...result };
       });
