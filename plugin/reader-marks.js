@@ -41,25 +41,39 @@ export function markSpan(text, start, end) {
   return e > s ? { start: s, end: e } : null;
 }
 
-export function markTargets(state) {
-  const targets = [];
-  for (const book of state.books.values()) {
+export const markStats = { diffs: 0 };
+/** The first 300 targets in book and proposal order. Work stops once they
+ * are collected; `spans` (optional) keeps the spans of proposals that were
+ * already diffed, keyed by proposal content, and is replaced by the spans
+ * this call used, so it stays bounded by what is marked. */
+export function markTargets(state, spans = null) {
+  const targets = [], used = new Map();
+  outer: for (const book of state.books.values()) {
     for (const item of book.pending) {
+      if (targets.length >= markLimit) break outer;
       if (typeof item.originalText !== 'string' || typeof item.proposedText !== 'string' || !book.bookId) continue;
-      const spans = diffHunks(item.originalText, item.proposedText).map(hunk => markSpan(item.originalText, hunk.start, hunk.end)).filter(Boolean);
-      spans.forEach((span, index) => targets.push({
+      const id = `${item.key}\u0000${item.originalText}\u0000${item.proposedText}`;
+      let list = spans?.get(id);
+      if (!list) {
+        markStats.diffs++;
+        list = diffHunks(item.originalText, item.proposedText).map(hunk => markSpan(item.originalText, hunk.start, hunk.end)).filter(Boolean);
+      }
+      used.set(id, list);
+      list.forEach((span, index) => targets.push({
         id: `nc-${String(item.key).replace(/[^A-Za-z0-9]/g, '').slice(0, 80)}-${index}`,
         bookId: book.bookId, bookUid: book.bookUid, sectionIndex: item.sectionIndex,
         text: item.originalText.slice(span.start, span.end), start: span.start, proposedText: item.proposedText
       }));
     }
   }
+  if (spans) { spans.clear(); for (const [id, list] of used) spans.set(id, list); }
   return targets.slice(0, markLimit);
 }
 
 export function createReaderMarks(call, { now = () => Date.now(), retryDelay = 5000 } = {}) {
   const drawn = new Map();
   const misses = new Map();
+  const spans = new Map(); // diffs of proposals that are marked now
   let running = null, pending = null, wake = null, revision = null;
   async function draw(target) {
     const found = await call('reader.findTextOccurrences', { bookId: target.bookId, bookUid: target.bookUid, sectionIndex: target.sectionIndex,
@@ -78,7 +92,8 @@ export function createReaderMarks(call, { now = () => Date.now(), retryDelay = 5
     wake = value;
   }
   async function drawState(state, enabled) {
-    const targets = enabled ? markTargets(state) : [];
+    if (!enabled) spans.clear();
+    const targets = enabled ? markTargets(state, spans) : [];
     const wanted = new Map(targets.map(target => [target.id, target]));
     for (const id of misses.keys()) if (!wanted.has(id)) misses.delete(id);
     let failed = 0;
@@ -126,7 +141,7 @@ export function createReaderMarks(call, { now = () => Date.now(), retryDelay = 5
     return (await call('storage.get', { key: MARK_REVISION_KEY }).catch(() => revision)) !== revision;
   }
   async function clearAll() {
-    drawn.clear(); misses.clear();
+    drawn.clear(); misses.clear(); spans.clear();
     await call('reader.clearAllHighlights', {}).catch(() => {});
   }
   return { sync, outdated, clearAll, drawn };

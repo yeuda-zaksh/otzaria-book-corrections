@@ -65,6 +65,7 @@ async function plugin({ host, storage, confirm = true, boot = {}, permissions = 
   };
   const DOMParser = class { parseFromString() { return { body: { textContent: '' } }; } };
   runInNewContext(bundle, {
+    AbortController, DOMException,
     window: { Otzaria: sdk }, crypto: webcrypto, TextEncoder, console, queueMicrotask, setTimeout, clearTimeout, DOMParser,
     CSS: { escape: value => value },
     document: { getElementById: el, createElement: tag => new Element(tag), querySelector: () => null, activeElement: null,

@@ -46,6 +46,7 @@ async function plugin({ storage = createStorage(), host = createFakeOtzaria(), c
     }
   };
   runInNewContext(bundle, {
+    AbortController, DOMException,
     window: { Otzaria: sdk }, crypto: webcrypto, TextEncoder, console, queueMicrotask, setTimeout, clearTimeout,
     CSS: { escape: value => value },
     document: { getElementById: el, createElement: tag => new Element(tag), querySelector: () => null, activeElement: null,

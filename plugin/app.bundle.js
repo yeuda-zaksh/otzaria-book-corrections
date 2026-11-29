@@ -187,20 +187,37 @@ async function request(call, method, args, signal) {
 }
 
 function tooLarge() { throw new Error('הספר גדול מדי לעריכה בתוסף (עד 10 MB).'); }
-function bytes(text) { return new TextEncoder().encode(text).length; }
+/** UTF-8 length without allocating an encoded copy (as TextEncoder counts it:
+ * a lone surrogate is a 3-byte replacement character). */
+function utf8Length(text, from = 0, to = text.length) {
+  let total = 0;
+  for (let i = from; i < to; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) total += 1;
+    else if (code < 0x800) total += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < to && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) { total += 4; i++; }
+    else total += 3;
+  }
+  return total;
+}
+const bytes = text => utf8Length(text);
 
 /** call resolves SDK data (not the RPC envelope). identity: {bookId, bookUid?}.
  * Returned offsets are UTF-16 offsets into originalText, end exclusive.
  * Do not derive later section indexes from edited text; retain these anchors.
  */
-async function loadBook(call, identity, onProgress = () => {}, { signal, includeRaw = false, deferSourceValidation = false } = {}) {
+/** `lean` (replacement only): sections carry only index and text, and no
+ * joined originalText is built, so a large book is held once, not twice. */
+async function loadBook(call, identity, onProgress = () => {}, { signal, includeRaw = false, deferSourceValidation = false, lean = false } = {}) {
   if (deferSourceValidation && !includeRaw) throw new Error('Deferred validation requires raw source.');
   if (typeof identity?.bookId !== 'string' || !identity.bookId) throw new Error('חסר זיהוי של הספר.');
   const details = await request(call, 'library.getBookDetails', identity, signal);
   if (details?.source !== 'library' || details?.type !== 'text') throw new Error('אפשר לערוך ספרי טקסט מספריית אוצריא בלבד.');
   const bookIdentity = { bookId: identity.bookId, ...(identity.bookUid ? { bookUid: identity.bookUid } : details.bookUid ? { bookUid: details.bookUid } : {}) };
   const chunks = [];
-  let offset = 0;
+  // UTF-8 size counted as chunks arrive, so an oversized book stops early.
+  // A surrogate pair split between two chunks is counted once, as 4 bytes.
+  let offset = 0, size = 0, carry = '';
   for (;;) {
     // Start with one read so small books and the host cache are not loaded four
     // times. Then overlap bounded batches; consume in source order, never in
@@ -213,6 +230,10 @@ async function loadBook(call, identity, onProgress = () => {}, { signal, include
       if (finished) continue;
       chunks.push(chunk); offset += chunk.length;
       if (offset > MAX_BOOK_BYTES) tooLarge();
+      const text = carry + chunk, last = text.charCodeAt(text.length - 1);
+      carry = last >= 0xd800 && last <= 0xdbff ? text.slice(-1) : '';
+      size += utf8Length(text, 0, text.length - carry.length);
+      if (size > MAX_BOOK_BYTES) tooLarge();
       finished = chunk.length < CHUNK_SIZE;
     }
     // Progress consumers update the UI. Report the completed batch once rather
@@ -220,8 +241,10 @@ async function loadBook(call, identity, onProgress = () => {}, { signal, include
     onProgress({ phase: 'content', loaded: offset, total: null });
     if (finished) break;
   }
+  size += utf8Length(carry);
+  if (size > MAX_BOOK_BYTES) tooLarge();
   const raw = chunks.join('');
-  if (bytes(raw) > MAX_BOOK_BYTES) tooLarge();
+  chunks.length = 0;
   const count = details.lineCount;
   if (!Number.isSafeInteger(count) || count < 1 || count > MAX_BOOK_BYTES) throw new Error('לא התקבל מספר פסקאות אמין; לא ניתן למפות דיווחים לספר.');
   const rawLines = raw.split('\n');
@@ -266,6 +289,14 @@ async function loadBook(call, identity, onProgress = () => {}, { signal, include
     }));
   }
   aborted(signal);
+  if (lean) {
+    let total = 0;
+    for (const text of lines) total += utf8Length(text) + 1;
+    if (total - 1 > MAX_BOOK_BYTES) tooLarge();
+    const sections = lines.map((text, index) => ({ index, text }));
+    onProgress({ phase: 'done', loaded: sections.length, total: sections.length });
+    return { details, identity: bookIdentity, sections, ...(includeRaw ? { rawLines: trusted ? rawLines : null } : {}) };
+  }
   let position = 0;
   const sections = lines.map((text, index) => {
     const start = position;
@@ -1600,25 +1631,39 @@ function markSpan(text, start, end) {
   return e > s ? { start: s, end: e } : null;
 }
 
-function markTargets(state) {
-  const targets = [];
-  for (const book of state.books.values()) {
+const markStats = { diffs: 0 };
+/** The first 300 targets in book and proposal order. Work stops once they
+ * are collected; `spans` (optional) keeps the spans of proposals that were
+ * already diffed, keyed by proposal content, and is replaced by the spans
+ * this call used, so it stays bounded by what is marked. */
+function markTargets(state, spans = null) {
+  const targets = [], used = new Map();
+  outer: for (const book of state.books.values()) {
     for (const item of book.pending) {
+      if (targets.length >= markLimit) break outer;
       if (typeof item.originalText !== 'string' || typeof item.proposedText !== 'string' || !book.bookId) continue;
-      const spans = diffHunks(item.originalText, item.proposedText).map(hunk => markSpan(item.originalText, hunk.start, hunk.end)).filter(Boolean);
-      spans.forEach((span, index) => targets.push({
+      const id = `${item.key}\u0000${item.originalText}\u0000${item.proposedText}`;
+      let list = spans?.get(id);
+      if (!list) {
+        markStats.diffs++;
+        list = diffHunks(item.originalText, item.proposedText).map(hunk => markSpan(item.originalText, hunk.start, hunk.end)).filter(Boolean);
+      }
+      used.set(id, list);
+      list.forEach((span, index) => targets.push({
         id: `nc-${String(item.key).replace(/[^A-Za-z0-9]/g, '').slice(0, 80)}-${index}`,
         bookId: book.bookId, bookUid: book.bookUid, sectionIndex: item.sectionIndex,
         text: item.originalText.slice(span.start, span.end), start: span.start, proposedText: item.proposedText
       }));
     }
   }
+  if (spans) { spans.clear(); for (const [id, list] of used) spans.set(id, list); }
   return targets.slice(0, markLimit);
 }
 
 function createReaderMarks(call, { now = () => Date.now(), retryDelay = 5000 } = {}) {
   const drawn = new Map();
   const misses = new Map();
+  const spans = new Map(); // diffs of proposals that are marked now
   let running = null, pending = null, wake = null, revision = null;
   async function draw(target) {
     const found = await call('reader.findTextOccurrences', { bookId: target.bookId, bookUid: target.bookUid, sectionIndex: target.sectionIndex,
@@ -1637,7 +1682,8 @@ function createReaderMarks(call, { now = () => Date.now(), retryDelay = 5000 } =
     wake = value;
   }
   async function drawState(state, enabled) {
-    const targets = enabled ? markTargets(state) : [];
+    if (!enabled) spans.clear();
+    const targets = enabled ? markTargets(state, spans) : [];
     const wanted = new Map(targets.map(target => [target.id, target]));
     for (const id of misses.keys()) if (!wanted.has(id)) misses.delete(id);
     let failed = 0;
@@ -1685,30 +1731,69 @@ function createReaderMarks(call, { now = () => Date.now(), retryDelay = 5000 } =
     return (await call('storage.get', { key: MARK_REVISION_KEY }).catch(() => revision)) !== revision;
   }
   async function clearAll() {
-    drawn.clear(); misses.clear();
+    drawn.clear(); misses.clear(); spans.clear();
     await call('reader.clearAllHighlights', {}).catch(() => {});
   }
   return { sync, outdated, clearAll, drawn };
 }
 
 
-// Keep only one active session's source, in memory. Every application still
-// validates all source paragraphs in Otzaria; cache never authorizes a write.
-function createReplacementBookLoader(call) {
-  let cached = null;
+const abortError = () => new DOMException('הפעולה בוטלה.', 'AbortError');
+// Waits for a promise unless the signal aborts first.
+function until(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError());
+  let listener;
+  return Promise.race([promise, new Promise((_, reject) => {
+    listener = () => reject(abortError());
+    signal.addEventListener('abort', listener, { once: true });
+  })]).finally(() => signal.removeEventListener('abort', listener));
+}
+
+// Keep only one active session's source, in memory, and only while it is
+// used: it is released when its session is no longer live, after an idle
+// period, or when nobody waits for a load in progress any more. Every
+// application still validates all source paragraphs in Otzaria; the cache
+// never authorizes a write.
+function createReplacementBookLoader(call, { idleMs = 300000, schedule = setTimeout, cancel = clearTimeout } = {}) {
+  let cached = null, idle = null;
+  function clear() {
+    if (idle !== null) { cancel(idle); idle = null; }
+    if (cached && !cached.done) cached.controller.abort();
+    cached = null;
+  }
+  function touch() {
+    if (idle !== null) cancel(idle);
+    idle = schedule(() => { idle = null; clear(); }, idleMs);
+    idle?.unref?.(); // Never keeps a test process (Node) alive.
+  }
   return {
-    clear() { cached = null; },
-    async load(snapshot, onProgress) {
+    clear,
+    get loaded() { return !!cached?.done; },
+    /** Drops the source unless its session is still live. */
+    retain(isLive) { if (cached && !isLive(cached.sessionId)) clear(); },
+    async load(snapshot, onProgress, { signal } = {}) {
       if (!snapshot?.sessionId || !snapshot.bookUid || !snapshot.libraryVersion) {
         throw new Error('נדרש סשן עריכה פעיל ומזוהה כדי לטעון את הספר להחלפה.');
       }
       const key = JSON.stringify([snapshot.sessionId, snapshot.bookUid, snapshot.libraryVersion]);
-      if (cached?.key === key) return cached.promise;
-      const entry = { key, promise: loadBook(call, { bookId: snapshot.bookId, bookUid: snapshot.bookUid }, onProgress,
-        { includeRaw: true, deferSourceValidation: true }) };
-      cached = entry;
-      try { return await entry.promise; }
-      catch (error) { if (cached === entry) cached = null; throw error; }
+      if (cached?.key !== key) {
+        clear();
+        const controller = new AbortController();
+        const entry = { key, sessionId: snapshot.sessionId, controller, waiters: 0, done: false };
+        entry.promise = loadBook(call, { bookId: snapshot.bookId, bookUid: snapshot.bookUid }, onProgress,
+          { includeRaw: true, deferSourceValidation: true, lean: true, signal: controller.signal });
+        entry.promise.then(() => { entry.done = true; }, () => { if (cached === entry) cached = null; });
+        cached = entry;
+      }
+      const entry = cached;
+      entry.waiters++;
+      try { const book = await until(entry.promise, signal); touch(); return book; }
+      finally {
+        entry.waiters--;
+        // The last consumer gave up before the book arrived: stop reading it.
+        if (!entry.done && entry.waiters === 0 && signal?.aborted && cached === entry) clear();
+      }
     }
   };
 }
@@ -1717,6 +1802,7 @@ const replaceUnsupportedText = /[<>\r\n\u2028\u2029]|&(?:#[xX]?[0-9a-fA-F]+|[a-z
 function replacementFailure(message, code = 'invalid_params') {
   throw Object.assign(new Error(message), { code: `error.${code}`, userMessage: message });
 }
+const tooManyChanges = () => replacementFailure('ההחלפה חורגת ממספר הפסקאות המותר בטיוטה. לא נעשה שינוי.', 'limit_exceeded');
 function replacementWordAt(text, index) {
   if (index < 0 || index >= text.length) return false;
   if (/[\uDC00-\uDFFF]/.test(text[index]) && index > 0) index--;
@@ -1763,7 +1849,30 @@ function replaceLiteral(text, query, replacement, wholeWords = true, { maxLength
   return { text: pieces.join(''), count, skipped };
 }
 
-function planReplacements(book, snapshot, { query, replacement, wholeWords = true }) {
+/** The plan, computed synchronously (small books and tests). */
+function planReplacements(book, snapshot, options) {
+  const steps = planSteps(book, snapshot, options);
+  for (;;) { const step = steps.next(); if (step.done) return step.value; }
+}
+/** The same plan in slices of about `sliceMs`, yielding to the page between
+ * slices; an aborted signal stops it before the next slice. */
+async function planReplacementsAsync(book, snapshot, options, { signal, sliceMs = 8, now = () => Date.now(),
+  pause = () => new Promise(resolve => setTimeout(resolve, 0)) } = {}) {
+  const steps = planSteps(book, snapshot, options);
+  let began = now();
+  for (;;) {
+    if (signal?.aborted) throw abortError();
+    const step = steps.next();
+    if (step.done) return step.value;
+    if (now() - began >= sliceMs) { await pause(); began = now(); }
+  }
+}
+const planStats = { sectionsScanned: 0 };
+// Yields after each block of sections. Stops as soon as the final plan is
+// proven to exceed the paragraph limit: a scanned paragraph's change is
+// final, while an unscanned paragraph may still revert an earlier change, so
+// only scanned paragraphs count towards the early proof.
+function* planSteps(book, snapshot, { query, replacement, wholeWords = true }) {
   if (typeof query !== 'string' || !query) replacementFailure('כתבו מילה או ביטוי לחיפוש.');
   if (typeof replacement !== 'string' || /[\r\n\u2028\u2029]/.test(query) || replaceUnsupportedText.test(replacement) ||
       [query, replacement].some(text => /[\uD800-\uDFFF]/u.test(text))) replacementFailure('אפשר להחליף טקסט פשוט בתוך פסקה, ללא תגיות או מעברי פסקה.');
@@ -1780,21 +1889,30 @@ function planReplacements(book, snapshot, { query, replacement, wholeWords = tru
   }
   const previews = [];
   const limits = snapshot.capabilities ?? {};
-  let occurrences = 0, skipped = 0;
+  let occurrences = 0, skipped = 0, settled = 0;
+  const maxChanges = limits.maxChanges ?? 500;
   for (const section of book.sections) {
+    planStats.sectionsScanned++;
+    if (section.index % 200 === 199) yield;
     const before = current.get(section.index)?.proposedText ?? section.text;
     const result = replaceLiteral(before, query, replacement, wholeWords, { maxLength: limits.maxTextLength ?? 20000 });
     skipped += result.skipped;
-    if (!result.count || result.text === before) continue;
+    if (!result.count || result.text === before) {
+      if (current.has(section.index) && ++settled > maxChanges) tooManyChanges();
+      continue;
+    }
     occurrences += result.count;
     previews.push({ sectionIndex: section.index, originalText: before, proposedText: result.text,
       originalSourceText: book.rawLines[section.index], occurrences: result.count });
     if (result.text === section.text) current.delete(section.index);
-    else current.set(section.index, { sectionIndex: section.index, originalSourceText: book.rawLines[section.index],
-      originalText: section.text, proposedText: result.text });
+    else {
+      current.set(section.index, { sectionIndex: section.index, originalSourceText: book.rawLines[section.index],
+        originalText: section.text, proposedText: result.text });
+      if (++settled > maxChanges) tooManyChanges();
+    }
   }
   const changes = [...current.values()].sort((a, b) => a.sectionIndex - b.sectionIndex);
-  if (changes.length > (limits.maxChanges ?? 500)) replacementFailure('ההחלפה חורגת ממספר הפסקאות המותר בטיוטה. לא נעשה שינוי.', 'limit_exceeded');
+  if (changes.length > maxChanges) tooManyChanges();
   let bytes = 0;
   for (const change of changes) {
     if (change.originalSourceText.length > (limits.maxTextLength ?? 20000) || change.proposedText.length > (limits.maxTextLength ?? 20000) ||
@@ -1815,7 +1933,9 @@ function planReplacements(book, snapshot, { query, replacement, wholeWords = tru
 // explicit, bound to the exact book/tab/session, and require final confirmation.
 function createReaderReplacement({ call, controller, loader, confirm, notify,
   now = () => Date.now(), lifetime = 120000 }) {
-  let remembered = null, active = null, generation = 0;
+  let remembered = null, active = null, generation = 0, abort = null;
+  // A stop or a closed field cancels the book load and the plan in progress.
+  function cancelWork() { abort?.abort(); abort = null; }
   const cancelled = new Map();
   function cancelQueued(sessionId) {
     cancelled.set(sessionId, remembered);
@@ -1868,9 +1988,18 @@ function createReaderReplacement({ call, controller, loader, confirm, notify,
         if (typeof event.text !== 'string') throw new Error('לא התקבל טקסט חלופי משדה החיפוש.');
         await call('search.setFieldActionState', { sessionId: event.sessionId, state: 'busy', tooltip: 'מכין תצוגת החלפה לאישור' });
         const snapshot = await controller.inspect(request.sessionId);
-        const book = await loader.load(snapshot);
-        const latest = await controller.inspect(request.sessionId); check();
-        const plan = planReplacements(book, latest, { query: request.query, replacement: event.text, wholeWords: true });
+        cancelWork(); abort = new AbortController();
+        const { signal } = abort;
+        let book, plan;
+        try {
+          book = await loader.load(snapshot, undefined, { signal });
+          const latest = await controller.inspect(request.sessionId); check();
+          plan = await planReplacementsAsync(book, latest, { query: request.query, replacement: event.text, wholeWords: true }, { signal });
+        } catch (error) {
+          if (error?.name === 'AbortError') throw Object.assign(new Error('הפעולה בוטלה כי שדה החיפוש השתנה או נסגר.'), { cancelled: true });
+          throw error;
+        }
+        check();
         if (!plan.occurrences) { notify('לא נמצאו התאמות מדויקות להחלפה. לא נעשה שינוי.'); return; }
         if (!same(await context(), request)) throw new Error('הספר או הלשונית השתנו. לא נעשה שינוי.');
         check();
@@ -1885,7 +2014,8 @@ ${plan.skipped} התאמות בתוך מילים ארוכות יותר (למשל
         const result = await controller.applyReplacements(plan);
         notify(`${plan.occurrences} החלפות הוחלו בקורא${result.saved ? ' ונשמרו בתוסף' : ' וממתינות לשמירת הטיוטה באוצריא'}. לא נשלחו דיווחים.`);
       } catch (error) {
-        remembered = null; loader.clear();
+        // A cancelled load keeps a source that is still being used elsewhere.
+        remembered = null; if (!error?.cancelled) loader.clear();
         throw error;
       } finally {
         if (!remembered) { await end(event.sessionId); if (active?.sessionId === event.sessionId) active = null; }
@@ -1896,7 +2026,7 @@ ${plan.skipped} התאמות בתוך מילים ארוכות יותר (למשל
         if (event?.actionId === 'replace-in-book' && event.sessionId) { cancelQueued(event.sessionId); await end(event.sessionId); }
         return;
       }
-      remembered = null; active = null; generation++;
+      remembered = null; active = null; generation++; cancelWork();
       await end(event.sessionId); notify('מצב ההחלפה בוטל. לא נעשה שינוי.');
     },
     ended(event) {
@@ -1907,7 +2037,7 @@ ${plan.skipped} התאמות בתוך מילים ארוכות יותר (למשל
       // Typing the alternative ends phase one's native field session. Retain
       // only the remembered search; the next click creates a new native lease.
       if (event.reason === 'edited' && active.phase === 'remember') { active = null; return; }
-      remembered = null; active = null; generation++;
+      remembered = null; active = null; generation++; cancelWork();
     }
   };
 }
@@ -2357,8 +2487,12 @@ async function reportToDeveloper() {
   } else if (result === 'cancelled') message('שליחת הדיווח בוטלה. הנוסח נשמר כאן לעריכה.');
   else throw new Error('לא התקבל אישור לשליחת הדיווח. הנוסח נשמר; בדקו באוצריא לפני ניסיון נוסף.');
 }
+// A preview in progress is cancelled when its input changes or the screen is
+// left: no further chunks are read and no stale result is shown.
+let previewAbort = null;
+function cancelPreview() { previewAbort?.abort(); previewAbort = null; }
 function invalidateReplacement(notice = '') {
-  replacePlan = null; replaceNotice = notice; renderReplace();
+  cancelPreview(); replacePlan = null; replaceNotice = notice; renderReplace();
 }
 function openReplace(sessionId) {
   el('replace-session').value = sessionId;
@@ -2387,21 +2521,31 @@ function renderReplace() {
   }
 }
 async function previewReplacement() {
-  replacePlan = null; replaceNotice = '';
+  cancelPreview(); replacePlan = null; replaceNotice = '';
+  const abort = previewAbort = new AbortController(), signal = abort.signal;
   const sessionId = el('replace-session').value, live = controller.sessions.get(sessionId);
   if (!live || live.ended) throw new Error('התחילו עריכה של הספר בקורא לפני חיפוש והחלפה.');
-  diagnostics.record('replacement.load.start');
-  const began = Date.now();
-  const book = await replacementBooks.load(live.snapshot, progress => {
-    if (progress.phase === 'content') message(`טוען את נוסח הספר לחיפוש… ${progress.loaded.toLocaleString('he-IL')} תווים`);
-  });
-  diagnostics.record('replacement.load.ok', { durationMs: Date.now() - began, count: book.sections.length });
-  const snapshot = await controller.inspect(sessionId);
+  const options = { query: String(el('replace-query').value ?? ''),
+    replacement: String(el('replace-with').value ?? ''), wholeWords: el('replace-whole-words').checked };
   try {
-    replacePlan = planReplacements(book, snapshot, { query: String(el('replace-query').value ?? ''),
-      replacement: String(el('replace-with').value ?? ''), wholeWords: el('replace-whole-words').checked });
-  } catch (error) { replacementBooks.clear(); throw error; }
-  message(replacePlan.occurrences ? 'התצוגה המקדימה מוכנה. בדקו אותה לפני החלפה.' : 'לא נמצאו התאמות לחיפוש בנוסח הנוכחי.');
+    diagnostics.record('replacement.load.start');
+    const began = Date.now();
+    const book = await replacementBooks.load(live.snapshot, progress => {
+      if (progress.phase === 'content' && !signal.aborted) message(`טוען את נוסח הספר לחיפוש… ${progress.loaded.toLocaleString('he-IL')} תווים`);
+    }, { signal });
+    diagnostics.record('replacement.load.ok', { durationMs: Date.now() - began, count: book.sections.length });
+    const snapshot = await controller.inspect(sessionId);
+    let plan;
+    try { plan = await planReplacementsAsync(book, snapshot, options, { signal }); }
+    catch (error) { if (error?.name !== 'AbortError') replacementBooks.clear(); throw error; }
+    if (signal.aborted) throw new DOMException('הפעולה בוטלה.', 'AbortError');
+    replacePlan = plan;
+    message(replacePlan.occurrences ? 'התצוגה המקדימה מוכנה. בדקו אותה לפני החלפה.' : 'לא נמצאו התאמות לחיפוש בנוסח הנוכחי.');
+  } catch (error) {
+    if (error?.name !== 'AbortError') throw error;
+    diagnostics.record('replacement.cancelled');
+    message('הכנת התצוגה המקדימה בוטלה.', false, 4000);
+  } finally { if (previewAbort === abort) previewAbort = null; }
 }
 async function applyReplacement() {
   const plan = replacePlan;
@@ -2471,6 +2615,8 @@ async function reload({ legacy: withLegacy = false } = {}) {
     sendVisibility.sync(state, controller.sessions, controller.activeElsewhere).catch(error => message(`לא ניתן לעדכן את סמל השליחה: ${error.message}`, true));
     syncMarks();
     scheduleQueued();
+    // The search source of a session that ended is released.
+    replacementBooks.retain(sessionId => { const live = controller.sessions.get(sessionId); return !!live && !live.ended; });
   })();
   return reloading;
 }
@@ -3053,7 +3199,7 @@ for (const id of ['replace-query', 'replace-with']) el(id).addEventListener('inp
 for (const id of ['replace-session', 'replace-whole-words']) el(id).addEventListener('change', () => invalidateReplacement());
 el('replace-preview').addEventListener('click', () => { afterBoot(() => run(previewReplacement)).catch(error => notify(errorText(error), true)); });
 el('replace-apply').addEventListener('click', () => { afterBoot(() => run(applyReplacement)).catch(error => notify(errorText(error), true)); });
-el('replace-back').addEventListener('click', () => showScreen('work', true));
+el('replace-back').addEventListener('click', () => { cancelPreview(); showScreen('work', true); });
 el('refresh').addEventListener('click', () => { afterBoot(() => run(async () => { await refreshTabs(); await controller.recoverOrphans(); }, { reload: 'all' })).catch(error => notify(errorText(error), true)); });
 el('embedded-native').addEventListener('click', () => run(async () => {
   await call('reader.setDefaultTextReader', { enabled: false }).catch(() => {});

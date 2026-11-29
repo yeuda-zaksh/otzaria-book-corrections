@@ -1,22 +1,61 @@
 import { loadBook } from './book.js';
 
-// Keep only one active session's source, in memory. Every application still
-// validates all source paragraphs in Otzaria; cache never authorizes a write.
-export function createReplacementBookLoader(call) {
-  let cached = null;
+const abortError = () => new DOMException('הפעולה בוטלה.', 'AbortError');
+// Waits for a promise unless the signal aborts first.
+function until(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError());
+  let listener;
+  return Promise.race([promise, new Promise((_, reject) => {
+    listener = () => reject(abortError());
+    signal.addEventListener('abort', listener, { once: true });
+  })]).finally(() => signal.removeEventListener('abort', listener));
+}
+
+// Keep only one active session's source, in memory, and only while it is
+// used: it is released when its session is no longer live, after an idle
+// period, or when nobody waits for a load in progress any more. Every
+// application still validates all source paragraphs in Otzaria; the cache
+// never authorizes a write.
+export function createReplacementBookLoader(call, { idleMs = 300000, schedule = setTimeout, cancel = clearTimeout } = {}) {
+  let cached = null, idle = null;
+  function clear() {
+    if (idle !== null) { cancel(idle); idle = null; }
+    if (cached && !cached.done) cached.controller.abort();
+    cached = null;
+  }
+  function touch() {
+    if (idle !== null) cancel(idle);
+    idle = schedule(() => { idle = null; clear(); }, idleMs);
+    idle?.unref?.(); // Never keeps a test process (Node) alive.
+  }
   return {
-    clear() { cached = null; },
-    async load(snapshot, onProgress) {
+    clear,
+    get loaded() { return !!cached?.done; },
+    /** Drops the source unless its session is still live. */
+    retain(isLive) { if (cached && !isLive(cached.sessionId)) clear(); },
+    async load(snapshot, onProgress, { signal } = {}) {
       if (!snapshot?.sessionId || !snapshot.bookUid || !snapshot.libraryVersion) {
         throw new Error('נדרש סשן עריכה פעיל ומזוהה כדי לטעון את הספר להחלפה.');
       }
       const key = JSON.stringify([snapshot.sessionId, snapshot.bookUid, snapshot.libraryVersion]);
-      if (cached?.key === key) return cached.promise;
-      const entry = { key, promise: loadBook(call, { bookId: snapshot.bookId, bookUid: snapshot.bookUid }, onProgress,
-        { includeRaw: true, deferSourceValidation: true }) };
-      cached = entry;
-      try { return await entry.promise; }
-      catch (error) { if (cached === entry) cached = null; throw error; }
+      if (cached?.key !== key) {
+        clear();
+        const controller = new AbortController();
+        const entry = { key, sessionId: snapshot.sessionId, controller, waiters: 0, done: false };
+        entry.promise = loadBook(call, { bookId: snapshot.bookId, bookUid: snapshot.bookUid }, onProgress,
+          { includeRaw: true, deferSourceValidation: true, lean: true, signal: controller.signal });
+        entry.promise.then(() => { entry.done = true; }, () => { if (cached === entry) cached = null; });
+        cached = entry;
+      }
+      const entry = cached;
+      entry.waiters++;
+      try { const book = await until(entry.promise, signal); touch(); return book; }
+      finally {
+        entry.waiters--;
+        // The last consumer gave up before the book arrived: stop reading it.
+        if (!entry.done && entry.waiters === 0 && signal?.aborted && cached === entry) clear();
+      }
     }
   };
 }
@@ -25,6 +64,7 @@ const replaceUnsupportedText = /[<>\r\n\u2028\u2029]|&(?:#[xX]?[0-9a-fA-F]+|[a-z
 function replacementFailure(message, code = 'invalid_params') {
   throw Object.assign(new Error(message), { code: `error.${code}`, userMessage: message });
 }
+const tooManyChanges = () => replacementFailure('ההחלפה חורגת ממספר הפסקאות המותר בטיוטה. לא נעשה שינוי.', 'limit_exceeded');
 function replacementWordAt(text, index) {
   if (index < 0 || index >= text.length) return false;
   if (/[\uDC00-\uDFFF]/.test(text[index]) && index > 0) index--;
@@ -71,7 +111,30 @@ export function replaceLiteral(text, query, replacement, wholeWords = true, { ma
   return { text: pieces.join(''), count, skipped };
 }
 
-export function planReplacements(book, snapshot, { query, replacement, wholeWords = true }) {
+/** The plan, computed synchronously (small books and tests). */
+export function planReplacements(book, snapshot, options) {
+  const steps = planSteps(book, snapshot, options);
+  for (;;) { const step = steps.next(); if (step.done) return step.value; }
+}
+/** The same plan in slices of about `sliceMs`, yielding to the page between
+ * slices; an aborted signal stops it before the next slice. */
+export async function planReplacementsAsync(book, snapshot, options, { signal, sliceMs = 8, now = () => Date.now(),
+  pause = () => new Promise(resolve => setTimeout(resolve, 0)) } = {}) {
+  const steps = planSteps(book, snapshot, options);
+  let began = now();
+  for (;;) {
+    if (signal?.aborted) throw abortError();
+    const step = steps.next();
+    if (step.done) return step.value;
+    if (now() - began >= sliceMs) { await pause(); began = now(); }
+  }
+}
+export const planStats = { sectionsScanned: 0 };
+// Yields after each block of sections. Stops as soon as the final plan is
+// proven to exceed the paragraph limit: a scanned paragraph's change is
+// final, while an unscanned paragraph may still revert an earlier change, so
+// only scanned paragraphs count towards the early proof.
+function* planSteps(book, snapshot, { query, replacement, wholeWords = true }) {
   if (typeof query !== 'string' || !query) replacementFailure('כתבו מילה או ביטוי לחיפוש.');
   if (typeof replacement !== 'string' || /[\r\n\u2028\u2029]/.test(query) || replaceUnsupportedText.test(replacement) ||
       [query, replacement].some(text => /[\uD800-\uDFFF]/u.test(text))) replacementFailure('אפשר להחליף טקסט פשוט בתוך פסקה, ללא תגיות או מעברי פסקה.');
@@ -88,21 +151,30 @@ export function planReplacements(book, snapshot, { query, replacement, wholeWord
   }
   const previews = [];
   const limits = snapshot.capabilities ?? {};
-  let occurrences = 0, skipped = 0;
+  let occurrences = 0, skipped = 0, settled = 0;
+  const maxChanges = limits.maxChanges ?? 500;
   for (const section of book.sections) {
+    planStats.sectionsScanned++;
+    if (section.index % 200 === 199) yield;
     const before = current.get(section.index)?.proposedText ?? section.text;
     const result = replaceLiteral(before, query, replacement, wholeWords, { maxLength: limits.maxTextLength ?? 20000 });
     skipped += result.skipped;
-    if (!result.count || result.text === before) continue;
+    if (!result.count || result.text === before) {
+      if (current.has(section.index) && ++settled > maxChanges) tooManyChanges();
+      continue;
+    }
     occurrences += result.count;
     previews.push({ sectionIndex: section.index, originalText: before, proposedText: result.text,
       originalSourceText: book.rawLines[section.index], occurrences: result.count });
     if (result.text === section.text) current.delete(section.index);
-    else current.set(section.index, { sectionIndex: section.index, originalSourceText: book.rawLines[section.index],
-      originalText: section.text, proposedText: result.text });
+    else {
+      current.set(section.index, { sectionIndex: section.index, originalSourceText: book.rawLines[section.index],
+        originalText: section.text, proposedText: result.text });
+      if (++settled > maxChanges) tooManyChanges();
+    }
   }
   const changes = [...current.values()].sort((a, b) => a.sectionIndex - b.sectionIndex);
-  if (changes.length > (limits.maxChanges ?? 500)) replacementFailure('ההחלפה חורגת ממספר הפסקאות המותר בטיוטה. לא נעשה שינוי.', 'limit_exceeded');
+  if (changes.length > maxChanges) tooManyChanges();
   let bytes = 0;
   for (const change of changes) {
     if (change.originalSourceText.length > (limits.maxTextLength ?? 20000) || change.proposedText.length > (limits.maxTextLength ?? 20000) ||

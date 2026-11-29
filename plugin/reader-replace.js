@@ -1,11 +1,13 @@
-import { planReplacements } from './find-replace.js';
+import { planReplacementsAsync } from './find-replace.js';
 
 // The native API supplies the field text only when its button is clicked.
 // It cannot add an input or rename the native search field. Keep both phases
 // explicit, bound to the exact book/tab/session, and require final confirmation.
 export function createReaderReplacement({ call, controller, loader, confirm, notify,
   now = () => Date.now(), lifetime = 120000 }) {
-  let remembered = null, active = null, generation = 0;
+  let remembered = null, active = null, generation = 0, abort = null;
+  // A stop or a closed field cancels the book load and the plan in progress.
+  function cancelWork() { abort?.abort(); abort = null; }
   const cancelled = new Map();
   function cancelQueued(sessionId) {
     cancelled.set(sessionId, remembered);
@@ -58,9 +60,18 @@ export function createReaderReplacement({ call, controller, loader, confirm, not
         if (typeof event.text !== 'string') throw new Error('לא התקבל טקסט חלופי משדה החיפוש.');
         await call('search.setFieldActionState', { sessionId: event.sessionId, state: 'busy', tooltip: 'מכין תצוגת החלפה לאישור' });
         const snapshot = await controller.inspect(request.sessionId);
-        const book = await loader.load(snapshot);
-        const latest = await controller.inspect(request.sessionId); check();
-        const plan = planReplacements(book, latest, { query: request.query, replacement: event.text, wholeWords: true });
+        cancelWork(); abort = new AbortController();
+        const { signal } = abort;
+        let book, plan;
+        try {
+          book = await loader.load(snapshot, undefined, { signal });
+          const latest = await controller.inspect(request.sessionId); check();
+          plan = await planReplacementsAsync(book, latest, { query: request.query, replacement: event.text, wholeWords: true }, { signal });
+        } catch (error) {
+          if (error?.name === 'AbortError') throw Object.assign(new Error('הפעולה בוטלה כי שדה החיפוש השתנה או נסגר.'), { cancelled: true });
+          throw error;
+        }
+        check();
         if (!plan.occurrences) { notify('לא נמצאו התאמות מדויקות להחלפה. לא נעשה שינוי.'); return; }
         if (!same(await context(), request)) throw new Error('הספר או הלשונית השתנו. לא נעשה שינוי.');
         check();
@@ -75,7 +86,8 @@ ${plan.skipped} התאמות בתוך מילים ארוכות יותר (למשל
         const result = await controller.applyReplacements(plan);
         notify(`${plan.occurrences} החלפות הוחלו בקורא${result.saved ? ' ונשמרו בתוסף' : ' וממתינות לשמירת הטיוטה באוצריא'}. לא נשלחו דיווחים.`);
       } catch (error) {
-        remembered = null; loader.clear();
+        // A cancelled load keeps a source that is still being used elsewhere.
+        remembered = null; if (!error?.cancelled) loader.clear();
         throw error;
       } finally {
         if (!remembered) { await end(event.sessionId); if (active?.sessionId === event.sessionId) active = null; }
@@ -86,7 +98,7 @@ ${plan.skipped} התאמות בתוך מילים ארוכות יותר (למשל
         if (event?.actionId === 'replace-in-book' && event.sessionId) { cancelQueued(event.sessionId); await end(event.sessionId); }
         return;
       }
-      remembered = null; active = null; generation++;
+      remembered = null; active = null; generation++; cancelWork();
       await end(event.sessionId); notify('מצב ההחלפה בוטל. לא נעשה שינוי.');
     },
     ended(event) {
@@ -97,7 +109,7 @@ ${plan.skipped} התאמות בתוך מילים ארוכות יותר (למשל
       // Typing the alternative ends phase one's native field session. Retain
       // only the remembered search; the next click creates a new native lease.
       if (event.reason === 'edited' && active.phase === 'remember') { active = null; return; }
-      remembered = null; active = null; generation++;
+      remembered = null; active = null; generation++; cancelWork();
     }
   };
 }

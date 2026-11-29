@@ -49,20 +49,37 @@ async function request(call, method, args, signal) {
 }
 
 function tooLarge() { throw new Error('הספר גדול מדי לעריכה בתוסף (עד 10 MB).'); }
-function bytes(text) { return new TextEncoder().encode(text).length; }
+/** UTF-8 length without allocating an encoded copy (as TextEncoder counts it:
+ * a lone surrogate is a 3-byte replacement character). */
+export function utf8Length(text, from = 0, to = text.length) {
+  let total = 0;
+  for (let i = from; i < to; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) total += 1;
+    else if (code < 0x800) total += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < to && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) { total += 4; i++; }
+    else total += 3;
+  }
+  return total;
+}
+const bytes = text => utf8Length(text);
 
 /** call resolves SDK data (not the RPC envelope). identity: {bookId, bookUid?}.
  * Returned offsets are UTF-16 offsets into originalText, end exclusive.
  * Do not derive later section indexes from edited text; retain these anchors.
  */
-export async function loadBook(call, identity, onProgress = () => {}, { signal, includeRaw = false, deferSourceValidation = false } = {}) {
+/** `lean` (replacement only): sections carry only index and text, and no
+ * joined originalText is built, so a large book is held once, not twice. */
+export async function loadBook(call, identity, onProgress = () => {}, { signal, includeRaw = false, deferSourceValidation = false, lean = false } = {}) {
   if (deferSourceValidation && !includeRaw) throw new Error('Deferred validation requires raw source.');
   if (typeof identity?.bookId !== 'string' || !identity.bookId) throw new Error('חסר זיהוי של הספר.');
   const details = await request(call, 'library.getBookDetails', identity, signal);
   if (details?.source !== 'library' || details?.type !== 'text') throw new Error('אפשר לערוך ספרי טקסט מספריית אוצריא בלבד.');
   const bookIdentity = { bookId: identity.bookId, ...(identity.bookUid ? { bookUid: identity.bookUid } : details.bookUid ? { bookUid: details.bookUid } : {}) };
   const chunks = [];
-  let offset = 0;
+  // UTF-8 size counted as chunks arrive, so an oversized book stops early.
+  // A surrogate pair split between two chunks is counted once, as 4 bytes.
+  let offset = 0, size = 0, carry = '';
   for (;;) {
     // Start with one read so small books and the host cache are not loaded four
     // times. Then overlap bounded batches; consume in source order, never in
@@ -75,6 +92,10 @@ export async function loadBook(call, identity, onProgress = () => {}, { signal, 
       if (finished) continue;
       chunks.push(chunk); offset += chunk.length;
       if (offset > MAX_BOOK_BYTES) tooLarge();
+      const text = carry + chunk, last = text.charCodeAt(text.length - 1);
+      carry = last >= 0xd800 && last <= 0xdbff ? text.slice(-1) : '';
+      size += utf8Length(text, 0, text.length - carry.length);
+      if (size > MAX_BOOK_BYTES) tooLarge();
       finished = chunk.length < CHUNK_SIZE;
     }
     // Progress consumers update the UI. Report the completed batch once rather
@@ -82,8 +103,10 @@ export async function loadBook(call, identity, onProgress = () => {}, { signal, 
     onProgress({ phase: 'content', loaded: offset, total: null });
     if (finished) break;
   }
+  size += utf8Length(carry);
+  if (size > MAX_BOOK_BYTES) tooLarge();
   const raw = chunks.join('');
-  if (bytes(raw) > MAX_BOOK_BYTES) tooLarge();
+  chunks.length = 0;
   const count = details.lineCount;
   if (!Number.isSafeInteger(count) || count < 1 || count > MAX_BOOK_BYTES) throw new Error('לא התקבל מספר פסקאות אמין; לא ניתן למפות דיווחים לספר.');
   const rawLines = raw.split('\n');
@@ -128,6 +151,14 @@ export async function loadBook(call, identity, onProgress = () => {}, { signal, 
     }));
   }
   aborted(signal);
+  if (lean) {
+    let total = 0;
+    for (const text of lines) total += utf8Length(text) + 1;
+    if (total - 1 > MAX_BOOK_BYTES) tooLarge();
+    const sections = lines.map((text, index) => ({ index, text }));
+    onProgress({ phase: 'done', loaded: sections.length, total: sections.length });
+    return { details, identity: bookIdentity, sections, ...(includeRaw ? { rawLines: trusted ? rawLines : null } : {}) };
+  }
   let position = 0;
   const sections = lines.map((text, index) => {
     const start = position;

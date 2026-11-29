@@ -7,7 +7,7 @@ import { loadBook, sourceText } from './book.js';
 import { mergeProposals } from './text-diff.js';
 import { createReaderMarks, marksEnabled, MARK_SETTING_KEY } from './reader-marks.js';
 import { appendFormattedDiff } from './book-format.js';
-import { planReplacements, createReplacementBookLoader } from './find-replace.js';
+import { planReplacementsAsync, createReplacementBookLoader } from './find-replace.js';
 import { createSendVisibility } from './send-visibility.js';
 import { createDiagnostics } from './diagnostics.js';
 import { createReaderReplacement } from './reader-replace.js';
@@ -146,8 +146,12 @@ async function reportToDeveloper() {
   } else if (result === 'cancelled') message('שליחת הדיווח בוטלה. הנוסח נשמר כאן לעריכה.');
   else throw new Error('לא התקבל אישור לשליחת הדיווח. הנוסח נשמר; בדקו באוצריא לפני ניסיון נוסף.');
 }
+// A preview in progress is cancelled when its input changes or the screen is
+// left: no further chunks are read and no stale result is shown.
+let previewAbort = null;
+function cancelPreview() { previewAbort?.abort(); previewAbort = null; }
 function invalidateReplacement(notice = '') {
-  replacePlan = null; replaceNotice = notice; renderReplace();
+  cancelPreview(); replacePlan = null; replaceNotice = notice; renderReplace();
 }
 function openReplace(sessionId) {
   el('replace-session').value = sessionId;
@@ -176,21 +180,31 @@ function renderReplace() {
   }
 }
 async function previewReplacement() {
-  replacePlan = null; replaceNotice = '';
+  cancelPreview(); replacePlan = null; replaceNotice = '';
+  const abort = previewAbort = new AbortController(), signal = abort.signal;
   const sessionId = el('replace-session').value, live = controller.sessions.get(sessionId);
   if (!live || live.ended) throw new Error('התחילו עריכה של הספר בקורא לפני חיפוש והחלפה.');
-  diagnostics.record('replacement.load.start');
-  const began = Date.now();
-  const book = await replacementBooks.load(live.snapshot, progress => {
-    if (progress.phase === 'content') message(`טוען את נוסח הספר לחיפוש… ${progress.loaded.toLocaleString('he-IL')} תווים`);
-  });
-  diagnostics.record('replacement.load.ok', { durationMs: Date.now() - began, count: book.sections.length });
-  const snapshot = await controller.inspect(sessionId);
+  const options = { query: String(el('replace-query').value ?? ''),
+    replacement: String(el('replace-with').value ?? ''), wholeWords: el('replace-whole-words').checked };
   try {
-    replacePlan = planReplacements(book, snapshot, { query: String(el('replace-query').value ?? ''),
-      replacement: String(el('replace-with').value ?? ''), wholeWords: el('replace-whole-words').checked });
-  } catch (error) { replacementBooks.clear(); throw error; }
-  message(replacePlan.occurrences ? 'התצוגה המקדימה מוכנה. בדקו אותה לפני החלפה.' : 'לא נמצאו התאמות לחיפוש בנוסח הנוכחי.');
+    diagnostics.record('replacement.load.start');
+    const began = Date.now();
+    const book = await replacementBooks.load(live.snapshot, progress => {
+      if (progress.phase === 'content' && !signal.aborted) message(`טוען את נוסח הספר לחיפוש… ${progress.loaded.toLocaleString('he-IL')} תווים`);
+    }, { signal });
+    diagnostics.record('replacement.load.ok', { durationMs: Date.now() - began, count: book.sections.length });
+    const snapshot = await controller.inspect(sessionId);
+    let plan;
+    try { plan = await planReplacementsAsync(book, snapshot, options, { signal }); }
+    catch (error) { if (error?.name !== 'AbortError') replacementBooks.clear(); throw error; }
+    if (signal.aborted) throw new DOMException('הפעולה בוטלה.', 'AbortError');
+    replacePlan = plan;
+    message(replacePlan.occurrences ? 'התצוגה המקדימה מוכנה. בדקו אותה לפני החלפה.' : 'לא נמצאו התאמות לחיפוש בנוסח הנוכחי.');
+  } catch (error) {
+    if (error?.name !== 'AbortError') throw error;
+    diagnostics.record('replacement.cancelled');
+    message('הכנת התצוגה המקדימה בוטלה.', false, 4000);
+  } finally { if (previewAbort === abort) previewAbort = null; }
 }
 async function applyReplacement() {
   const plan = replacePlan;
@@ -260,6 +274,8 @@ async function reload({ legacy: withLegacy = false } = {}) {
     sendVisibility.sync(state, controller.sessions, controller.activeElsewhere).catch(error => message(`לא ניתן לעדכן את סמל השליחה: ${error.message}`, true));
     syncMarks();
     scheduleQueued();
+    // The search source of a session that ended is released.
+    replacementBooks.retain(sessionId => { const live = controller.sessions.get(sessionId); return !!live && !live.ended; });
   })();
   return reloading;
 }
@@ -842,7 +858,7 @@ for (const id of ['replace-query', 'replace-with']) el(id).addEventListener('inp
 for (const id of ['replace-session', 'replace-whole-words']) el(id).addEventListener('change', () => invalidateReplacement());
 el('replace-preview').addEventListener('click', () => { afterBoot(() => run(previewReplacement)).catch(error => notify(errorText(error), true)); });
 el('replace-apply').addEventListener('click', () => { afterBoot(() => run(applyReplacement)).catch(error => notify(errorText(error), true)); });
-el('replace-back').addEventListener('click', () => showScreen('work', true));
+el('replace-back').addEventListener('click', () => { cancelPreview(); showScreen('work', true); });
 el('refresh').addEventListener('click', () => { afterBoot(() => run(async () => { await refreshTabs(); await controller.recoverOrphans(); }, { reload: 'all' })).catch(error => notify(errorText(error), true)); });
 el('embedded-native').addEventListener('click', () => run(async () => {
   await call('reader.setDefaultTextReader', { enabled: false }).catch(() => {});
