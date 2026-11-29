@@ -39,6 +39,12 @@ for (const topic of ['app.startup', 'reader.current_ref_changed']) {
 }
 assert.ok(manifest.permissions.includes('events.subscribe:reader.current_ref_changed'), 'reading wakes the engine to redraw marks');
 assert.ok(!manifest.contributes.startup.keepAlive || manifest.permissions.includes('app.background_keep_alive'), 'keepAlive is declared with its permission');
+// The background engine loads a page without screens, stylesheet or icons.
+assert.equal(manifest.contributes.background?.entrypoint, 'background.html', 'a light background entrypoint is declared');
+const backgroundPage = await readFile('plugin/background.html', 'utf8');
+assert.ok(backgroundPage.includes('<script src="app.bundle.js"></script>'), 'the background page runs the bundle');
+assert.ok(!/<link|<svg|<style|<button|<main/i.test(backgroundPage), 'the background page has no UI');
+assert.ok((await readFile('scripts/pack.mjs', 'utf8')).includes("'background.html'"), 'the background page is packed');
 // Acknowledge only after the plugin copy was saved (contract: "save before acknowledge").
 const keep = committed.slice(committed.indexOf('async function keep('), committed.indexOf('async function latest('));
 assert.ok(keep.indexOf('store.saveVersion') > 0 && keep.indexOf('store.saveVersion') < keep.indexOf('acknowledge('), 'save precedes acknowledge');

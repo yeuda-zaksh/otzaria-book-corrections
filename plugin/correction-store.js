@@ -62,6 +62,12 @@ export function createCorrectionStore(call, { now = () => Date.now(), nonce = ()
     recordReads = result.catch(() => {});
     return result;
   }
+  const metaCache = new Map(), META = [SESSION, FINAL, INTENT];
+  function readMeta() {
+    const result = recordReads.then(() => readAll(call, metaCache, key => META.some(prefix => key.startsWith(prefix)), META_LIMITS));
+    recordReads = result.catch(() => {});
+    return result;
+  }
   async function setOnce(key, value) {
     // Immutable record: an existing value is the same content and is kept.
     if (await call('storage.get', { key }) != null) return false;
@@ -122,7 +128,10 @@ export function createCorrectionStore(call, { now = () => Date.now(), nonce = ()
      * later unresolved begin intent. Otherwise null (the contract carries no
      * session identity in drafts). */
     async attributionFor(bookUid) {
-      const records = await readRecords();
+      // Only the small session, final and intent records, freshly listed for
+      // every draft (another instance may begin a session meanwhile), from a
+      // cache of their own: recovering many drafts never re-reads versions.
+      const records = await readMeta();
       const sessions = records.filter(({ key, value }) => key.startsWith(SESSION) && value.bookUid === bookUid).map(({ value }) => value);
       const finals = new Set(records.filter(({ key, value }) => key.startsWith(FINAL) && value.bookUid === bookUid).map(({ value }) => value.sessionId));
       const latest = sessions.sort((a, b) => a.beganAt - b.beganAt).at(-1);
@@ -140,10 +149,17 @@ export function createCorrectionStore(call, { now = () => Date.now(), nonce = ()
      * with a higher version are later and independent. */
     async markInherited(sessionId, bookUid, sections, baseVersion = null) {
       const base = Number.isSafeInteger(baseVersion) ? baseVersion : await newestStoredVersion(readRecords, bookUid);
-      for (const sectionIndex of new Set(sections)) {
-        await setOnce(`${INHERITED}${keyPart(bookUid)}:${keyPart(sessionId)}:${sectionIndex}`,
-          { schema: SCHEMA, sessionId, bookUid, sectionIndex, base });
-      }
+      // Independent immutable records: written four at a time. All are
+      // written before this returns, so the caller's later save and
+      // acknowledgement still follow them; any failure rejects.
+      const pending = [...new Set(sections)];
+      await Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
+        while (pending.length) {
+          const sectionIndex = pending.shift();
+          await setOnce(`${INHERITED}${keyPart(bookUid)}:${keyPart(sessionId)}:${sectionIndex}`,
+            { schema: SCHEMA, sessionId, bookUid, sectionIndex, base });
+        }
+      }));
     },
     async resolve(bookUid, itemKey, status, data = {}) {
       if (!resolvedStatuses.has(status)) throw new Error(`Unknown resolution ${status}`);
@@ -275,8 +291,10 @@ function freeze(value) {
 // would replace the whole cache on every pass and hit nothing). A key that
 // is no longer listed leaves the cache, which frees room for new records.
 const CACHE_RECORDS = 256, CACHE_CHARS = 4 * 1024 * 1024;
-async function readAll(call, cache = new Map()) {
-  const keys = ((await call('storage.list')) ?? []).filter(key => key.startsWith(PREFIX));
+// Session metadata records are a few hundred bytes each.
+const META_LIMITS = { records: 8192, chars: 2 * 1024 * 1024 };
+async function readAll(call, cache = new Map(), include = () => true, { records: maxRecords = CACHE_RECORDS, chars: maxChars = CACHE_CHARS } = {}) {
+  const keys = ((await call('storage.list')) ?? []).filter(key => key.startsWith(PREFIX) && include(key));
   const present = new Set(keys);
   for (const key of cache.keys()) if (!present.has(key)) cache.delete(key);
   const records = new Array(keys.length);
@@ -293,7 +311,7 @@ async function readAll(call, cache = new Map()) {
         // Shared between loads, so it is frozen; callers get copies of the merged state.
         freeze(value);
         const chars = JSON.stringify(value).length;
-        if (cache.size < CACHE_RECORDS && cachedChars + chars <= CACHE_CHARS) { cache.set(key, { value, chars }); cachedChars += chars; }
+        if (cache.size < maxRecords && cachedChars + chars <= maxChars) { cache.set(key, { value, chars }); cachedChars += chars; }
       }
       records[index] = { key, value };
     }

@@ -12,7 +12,11 @@ import { createSendVisibility } from './send-visibility.js';
 import { createDiagnostics } from './diagnostics.js';
 import { createReaderReplacement } from './reader-replace.js';
 import { queuedReports, refreshQueuedStatuses } from './queued-status.js';
-const el = id => document.getElementById(id), host = window.Otzaria;
+// The background entrypoint (background.html) has no screens: an element it
+// lacks is a detached stand-in, so the same code runs with nothing to lay out.
+const detached = new Map();
+const el = id => document.getElementById(id) ?? detached.get(id) ?? detached.set(id, document.createElement('div')).get(id);
+const host = window.Otzaria;
 let diagnostics;
 const rawCall = host ? createRpcCall(host, { onRetry: data => diagnostics?.record('rpc.retry', data) }) : async () => { throw new Error('יש לפתוח את התוסף מתוך אוצריא.'); };
 diagnostics = createDiagnostics(rawCall, { deferMaintenance: true });
@@ -41,6 +45,29 @@ let queuedFor = null, queuedList = [], queuedRound = null, queuedCursor = 0, que
 const queuedBackoff = new Map();
 // Views are built only when a page shows them; a background instance builds none.
 let renderDeferred = false;
+// A background instance with nothing to do ends itself (plugin.backgroundDone)
+// instead of holding its WebView. It stays while a session of it is open,
+// while any operation, reload or status round runs, and while it holds reader
+// marks: the host removes an instance's highlights with it. The host defers
+// the shutdown when an event or a request arrives meanwhile.
+const BACKGROUND_IDLE_MS = 5000;
+let finishTimer = null, finished = false;
+function scheduleFinish() {
+  if (!background || finished || typeof setTimeout !== 'function') return;
+  if (finishTimer !== null) clearTimeout(finishTimer);
+  finishTimer = setTimeout(finishIfIdle, BACKGROUND_IDLE_MS);
+}
+function backgroundIdle() {
+  return !busy && !operationsPending && !reloading && !queuedRound && !controller.busy && !controller.editing && marks.drawn.size === 0;
+}
+async function finishIfIdle() {
+  finishTimer = null;
+  if (!backgroundIdle()) { if (!controller.editing && marks.drawn.size === 0) scheduleFinish(); return; }
+  await diagnostics.flush().catch(() => {});
+  if (!backgroundIdle()) { scheduleFinish(); return; }
+  finished = (await call('plugin.backgroundDone').catch(() => false)) === true;
+  diagnostics.record('background.done', { success: finished });
+}
 const reasons = {
   source_changed: 'המקור השתנה מאז התיקון', not_found: 'הפסקה אינה קיימת עוד בספר',
   invalid: 'הנתונים פגומים או שההצעה אינה נתמכת', displaced: 'עריכה שלא נשמרה בחלון שאיבד את הבעלות על הספר',
@@ -225,7 +252,9 @@ ${plan.skipped} התאמות בתוך מילים ארוכות יותר (למשל
 let operations = Promise.resolve();
 // `reload`: 'state' (default) re-reads the corrections, 'all' also the
 // read-only drafts of earlier versions, 'none' nothing (views, logs, reports).
+let operationsPending = 0;
 function run(action, { reload: scope = 'state' } = {}) {
+  operationsPending++;
   operations = operations.then(async () => {
     busy = true; render();
     const began = Date.now();
@@ -235,6 +264,7 @@ function run(action, { reload: scope = 'state' } = {}) {
     finally {
       if (scope !== 'none') await reload({ legacy: scope === 'all' }).catch(error => { diagnostics.error('reload.error', error); message(error.message, true); });
       busy = false; render(); diagnostics.flush();
+      operationsPending--; scheduleFinish();
     }
   });
   return operations;
@@ -276,8 +306,30 @@ async function reload({ legacy: withLegacy = false } = {}) {
     scheduleQueued();
     // The search source of a session that ended is released.
     replacementBooks.retain(sessionId => { const live = controller.sessions.get(sessionId); return !!live && !live.ended; });
+    compactIdleBooks();
+    scheduleFinish();
   })();
   return reloading;
+}
+// Saved versions of a book whose proposals are all handled are removed
+// (behind a floor record) whenever it becomes idle: after a send, a dismissal,
+// a merge or the end of a session, not only after sending. Never while a
+// session of the book is open here or elsewhere, and never the history
+// (resolution records are kept). At most two books per reload, each version once.
+const compacted = new Set();
+function compactIdleBooks() {
+  let budget = 2;
+  for (const book of state.books.values()) {
+    if (!budget) break;
+    const version = state.bookVersions?.get(book.bookUid);
+    const id = `${book.bookUid}\u0000${version}`;
+    if (version === undefined || compacted.has(id) || !book.entries.length || book.pending.length || book.conflicts.length ||
+        book.inFlight.length || book.openSessions.size || liveFor(book.bookUid) ||
+        [...controller.activeElsewhere.values()].some(meta => meta.bookUid === book.bookUid)) continue;
+    compacted.add(id); budget--;
+    const snapshot = state;
+    store.compact(snapshot, book.bookUid).then(removed => { if (removed) reload().catch(() => {}); }, () => {});
+  }
 }
 function syncMarks() {
   if (highlightGranted) marks.sync(state, marksOn).catch(() => {});
@@ -883,7 +935,7 @@ function render() {
 // otherwise a click queued behind it looks accepted and later finds them disabled.
 async function initialize(boot) {
   busy = true;
-  try { await initializePage(boot); } finally { busy = false; render(); }
+  try { await initializePage(boot); } finally { busy = false; render(); scheduleFinish(); }
 }
 async function initializePage(boot) {
   background = boot?.app?.runMode === 'background';
@@ -961,6 +1013,7 @@ if (host) {
     // Reading moves the reference constantly: counted, not logged one by one.
     if (name === 'reader.current_ref_changed') diagnostics.count(`host.${name}`);
     else diagnostics.record('host.event', { name, revision: event?.revision, sectionIndex: event?.sectionIndex, reason: event?.reason });
+    scheduleFinish();
     return handler(event);
   });
   onHost('theme.changed', applyTheme);

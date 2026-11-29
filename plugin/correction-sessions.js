@@ -15,8 +15,10 @@ export function createSessionController({ call, store, onChange = () => {}, onNo
   const activeElsewhere = new Map(); // draftId -> list summary
   let queue = Promise.resolve();
   const refreshing = new Set();
+  let queued = 0; // tasks waiting or running in the queue
   function enqueue(task) {
-    const run = queue.then(task);
+    queued++;
+    const run = queue.then(task).finally(() => { queued--; });
     queue = run.catch(() => {});
     return run;
   }
@@ -70,6 +72,10 @@ export function createSessionController({ call, store, onChange = () => {}, onNo
     sessions,
     activeElsewhere,
     enqueue,
+    /** True while a session operation waits or runs. */
+    get busy() { return queued > 0; },
+    /** True while a session of this instance is open in the reader. */
+    get editing() { return [...sessions.values()].some(item => !item.ended); },
     keep,
     /** Begin (or rejoin) the session of one exact reader tab. */
     begin(tabId) {

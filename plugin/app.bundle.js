@@ -551,6 +551,12 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
     recordReads = result.catch(() => {});
     return result;
   }
+  const metaCache = new Map(), META = [SESSION, FINAL, INTENT];
+  function readMeta() {
+    const result = recordReads.then(() => readAll(call, metaCache, key => META.some(prefix => key.startsWith(prefix)), META_LIMITS));
+    recordReads = result.catch(() => {});
+    return result;
+  }
   async function setOnce(key, value) {
     // Immutable record: an existing value is the same content and is kept.
     if (await call('storage.get', { key }) != null) return false;
@@ -611,7 +617,10 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
      * later unresolved begin intent. Otherwise null (the contract carries no
      * session identity in drafts). */
     async attributionFor(bookUid) {
-      const records = await readRecords();
+      // Only the small session, final and intent records, freshly listed for
+      // every draft (another instance may begin a session meanwhile), from a
+      // cache of their own: recovering many drafts never re-reads versions.
+      const records = await readMeta();
       const sessions = records.filter(({ key, value }) => key.startsWith(SESSION) && value.bookUid === bookUid).map(({ value }) => value);
       const finals = new Set(records.filter(({ key, value }) => key.startsWith(FINAL) && value.bookUid === bookUid).map(({ value }) => value.sessionId));
       const latest = sessions.sort((a, b) => a.beganAt - b.beganAt).at(-1);
@@ -629,10 +638,17 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
      * with a higher version are later and independent. */
     async markInherited(sessionId, bookUid, sections, baseVersion = null) {
       const base = Number.isSafeInteger(baseVersion) ? baseVersion : await newestStoredVersion(readRecords, bookUid);
-      for (const sectionIndex of new Set(sections)) {
-        await setOnce(`${INHERITED}${keyPart(bookUid)}:${keyPart(sessionId)}:${sectionIndex}`,
-          { schema: SCHEMA, sessionId, bookUid, sectionIndex, base });
-      }
+      // Independent immutable records: written four at a time. All are
+      // written before this returns, so the caller's later save and
+      // acknowledgement still follow them; any failure rejects.
+      const pending = [...new Set(sections)];
+      await Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
+        while (pending.length) {
+          const sectionIndex = pending.shift();
+          await setOnce(`${INHERITED}${keyPart(bookUid)}:${keyPart(sessionId)}:${sectionIndex}`,
+            { schema: SCHEMA, sessionId, bookUid, sectionIndex, base });
+        }
+      }));
     },
     async resolve(bookUid, itemKey, status, data = {}) {
       if (!resolvedStatuses.has(status)) throw new Error(`Unknown resolution ${status}`);
@@ -764,8 +780,10 @@ function freeze(value) {
 // would replace the whole cache on every pass and hit nothing). A key that
 // is no longer listed leaves the cache, which frees room for new records.
 const CACHE_RECORDS = 256, CACHE_CHARS = 4 * 1024 * 1024;
-async function readAll(call, cache = new Map()) {
-  const keys = ((await call('storage.list')) ?? []).filter(key => key.startsWith(PREFIX));
+// Session metadata records are a few hundred bytes each.
+const META_LIMITS = { records: 8192, chars: 2 * 1024 * 1024 };
+async function readAll(call, cache = new Map(), include = () => true, { records: maxRecords = CACHE_RECORDS, chars: maxChars = CACHE_CHARS } = {}) {
+  const keys = ((await call('storage.list')) ?? []).filter(key => key.startsWith(PREFIX) && include(key));
   const present = new Set(keys);
   for (const key of cache.keys()) if (!present.has(key)) cache.delete(key);
   const records = new Array(keys.length);
@@ -782,7 +800,7 @@ async function readAll(call, cache = new Map()) {
         // Shared between loads, so it is frozen; callers get copies of the merged state.
         freeze(value);
         const chars = JSON.stringify(value).length;
-        if (cache.size < CACHE_RECORDS && cachedChars + chars <= CACHE_CHARS) { cache.set(key, { value, chars }); cachedChars += chars; }
+        if (cache.size < maxRecords && cachedChars + chars <= maxChars) { cache.set(key, { value, chars }); cachedChars += chars; }
       }
       records[index] = { key, value };
     }
@@ -979,8 +997,10 @@ function createSessionController({ call, store, onChange = () => {}, onNotice = 
   const activeElsewhere = new Map(); // draftId -> list summary
   let queue = Promise.resolve();
   const refreshing = new Set();
+  let queued = 0; // tasks waiting or running in the queue
   function enqueue(task) {
-    const run = queue.then(task);
+    queued++;
+    const run = queue.then(task).finally(() => { queued--; });
     queue = run.catch(() => {});
     return run;
   }
@@ -1034,6 +1054,10 @@ function createSessionController({ call, store, onChange = () => {}, onNotice = 
     sessions,
     activeElsewhere,
     enqueue,
+    /** True while a session operation waits or runs. */
+    get busy() { return queued > 0; },
+    /** True while a session of this instance is open in the reader. */
+    get editing() { return [...sessions.values()].some(item => !item.ended); },
     keep,
     /** Begin (or rejoin) the session of one exact reader tab. */
     begin(tabId) {
@@ -2384,7 +2408,11 @@ function createDiagnostics(rawCall, { now = () => Date.now(),
   return api;
 }
 
-const el = id => document.getElementById(id), host = window.Otzaria;
+// The background entrypoint (background.html) has no screens: an element it
+// lacks is a detached stand-in, so the same code runs with nothing to lay out.
+const detached = new Map();
+const el = id => document.getElementById(id) ?? detached.get(id) ?? detached.set(id, document.createElement('div')).get(id);
+const host = window.Otzaria;
 let diagnostics;
 const rawCall = host ? createRpcCall(host, { onRetry: data => diagnostics?.record('rpc.retry', data) }) : async () => { throw new Error('יש לפתוח את התוסף מתוך אוצריא.'); };
 diagnostics = createDiagnostics(rawCall, { deferMaintenance: true });
@@ -2413,6 +2441,29 @@ let queuedFor = null, queuedList = [], queuedRound = null, queuedCursor = 0, que
 const queuedBackoff = new Map();
 // Views are built only when a page shows them; a background instance builds none.
 let renderDeferred = false;
+// A background instance with nothing to do ends itself (plugin.backgroundDone)
+// instead of holding its WebView. It stays while a session of it is open,
+// while any operation, reload or status round runs, and while it holds reader
+// marks: the host removes an instance's highlights with it. The host defers
+// the shutdown when an event or a request arrives meanwhile.
+const BACKGROUND_IDLE_MS = 5000;
+let finishTimer = null, finished = false;
+function scheduleFinish() {
+  if (!background || finished || typeof setTimeout !== 'function') return;
+  if (finishTimer !== null) clearTimeout(finishTimer);
+  finishTimer = setTimeout(finishIfIdle, BACKGROUND_IDLE_MS);
+}
+function backgroundIdle() {
+  return !busy && !operationsPending && !reloading && !queuedRound && !controller.busy && !controller.editing && marks.drawn.size === 0;
+}
+async function finishIfIdle() {
+  finishTimer = null;
+  if (!backgroundIdle()) { if (!controller.editing && marks.drawn.size === 0) scheduleFinish(); return; }
+  await diagnostics.flush().catch(() => {});
+  if (!backgroundIdle()) { scheduleFinish(); return; }
+  finished = (await call('plugin.backgroundDone').catch(() => false)) === true;
+  diagnostics.record('background.done', { success: finished });
+}
 const reasons = {
   source_changed: 'המקור השתנה מאז התיקון', not_found: 'הפסקה אינה קיימת עוד בספר',
   invalid: 'הנתונים פגומים או שההצעה אינה נתמכת', displaced: 'עריכה שלא נשמרה בחלון שאיבד את הבעלות על הספר',
@@ -2597,7 +2648,9 @@ ${plan.skipped} התאמות בתוך מילים ארוכות יותר (למשל
 let operations = Promise.resolve();
 // `reload`: 'state' (default) re-reads the corrections, 'all' also the
 // read-only drafts of earlier versions, 'none' nothing (views, logs, reports).
+let operationsPending = 0;
 function run(action, { reload: scope = 'state' } = {}) {
+  operationsPending++;
   operations = operations.then(async () => {
     busy = true; render();
     const began = Date.now();
@@ -2607,6 +2660,7 @@ function run(action, { reload: scope = 'state' } = {}) {
     finally {
       if (scope !== 'none') await reload({ legacy: scope === 'all' }).catch(error => { diagnostics.error('reload.error', error); message(error.message, true); });
       busy = false; render(); diagnostics.flush();
+      operationsPending--; scheduleFinish();
     }
   });
   return operations;
@@ -2648,8 +2702,30 @@ async function reload({ legacy: withLegacy = false } = {}) {
     scheduleQueued();
     // The search source of a session that ended is released.
     replacementBooks.retain(sessionId => { const live = controller.sessions.get(sessionId); return !!live && !live.ended; });
+    compactIdleBooks();
+    scheduleFinish();
   })();
   return reloading;
+}
+// Saved versions of a book whose proposals are all handled are removed
+// (behind a floor record) whenever it becomes idle: after a send, a dismissal,
+// a merge or the end of a session, not only after sending. Never while a
+// session of the book is open here or elsewhere, and never the history
+// (resolution records are kept). At most two books per reload, each version once.
+const compacted = new Set();
+function compactIdleBooks() {
+  let budget = 2;
+  for (const book of state.books.values()) {
+    if (!budget) break;
+    const version = state.bookVersions?.get(book.bookUid);
+    const id = `${book.bookUid}\u0000${version}`;
+    if (version === undefined || compacted.has(id) || !book.entries.length || book.pending.length || book.conflicts.length ||
+        book.inFlight.length || book.openSessions.size || liveFor(book.bookUid) ||
+        [...controller.activeElsewhere.values()].some(meta => meta.bookUid === book.bookUid)) continue;
+    compacted.add(id); budget--;
+    const snapshot = state;
+    store.compact(snapshot, book.bookUid).then(removed => { if (removed) reload().catch(() => {}); }, () => {});
+  }
 }
 function syncMarks() {
   if (highlightGranted) marks.sync(state, marksOn).catch(() => {});
@@ -3255,7 +3331,7 @@ function render() {
 // otherwise a click queued behind it looks accepted and later finds them disabled.
 async function initialize(boot) {
   busy = true;
-  try { await initializePage(boot); } finally { busy = false; render(); }
+  try { await initializePage(boot); } finally { busy = false; render(); scheduleFinish(); }
 }
 async function initializePage(boot) {
   background = boot?.app?.runMode === 'background';
@@ -3333,6 +3409,7 @@ if (host) {
     // Reading moves the reference constantly: counted, not logged one by one.
     if (name === 'reader.current_ref_changed') diagnostics.count(`host.${name}`);
     else diagnostics.record('host.event', { name, revision: event?.revision, sectionIndex: event?.sectionIndex, reason: event?.reason });
+    scheduleFinish();
     return handler(event);
   });
   onHost('theme.changed', applyTheme);
