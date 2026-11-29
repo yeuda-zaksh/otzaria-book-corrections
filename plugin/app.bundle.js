@@ -536,7 +536,7 @@ function copyChange({ sectionIndex, originalSourceText, originalText, proposedTe
 }
 const sameChange = (a, b) => a.sectionIndex === b.sectionIndex && a.originalSourceText === b.originalSourceText && a.proposedText === b.proposedText;
 
-function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${now()}-${Math.random().toString(36).slice(2)}` } = {}) {
+function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${now()}-${Math.random().toString(36).slice(2)}`, cacheLimits } = {}) {
   // nc records are immutable. Always list keys to discover other instances'
   // writes/removals, but do not fetch every historical record after each click.
   // Acknowledgement readbacks below deliberately bypass this cache.
@@ -547,7 +547,7 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
   let fingerprint = 0, historyFingerprint = 0, lastBooks = '', bookVersion = 0;
   let recordReads = Promise.resolve();
   function readRecords() {
-    const result = recordReads.then(() => readAll(call, recordCache));
+    const result = recordReads.then(() => readAll(call, recordCache, undefined, cacheLimits));
     recordReads = result.catch(() => {});
     return result;
   }
@@ -774,12 +774,14 @@ function freeze(value) {
   return value;
 }
 
-// Immutable records, parsed once. About 8 MB of serialized UTF-16, at most
-// 256 records. Records are admitted while there is room and never evicted
+// Immutable records, parsed once. About 8 MB of serialized UTF-16 (4M chars), at most
+// 16,384 records. Records are admitted while there is room and never evicted
 // by the scan that reads them (an evicting scan larger than the capacity
 // would replace the whole cache on every pass and hit nothing). A key that
 // is no longer listed leaves the cache, which frees room for new records.
-const CACHE_RECORDS = 256, CACHE_CHARS = 4 * 1024 * 1024;
+// Bounded by size first: small records (decisions, sessions) are many and
+// cheap to keep, so a long history is not read again on every refresh.
+const CACHE_RECORDS = 16384, CACHE_CHARS = 4 * 1024 * 1024;
 // Session metadata records are a few hundred bytes each.
 const META_LIMITS = { records: 8192, chars: 2 * 1024 * 1024 };
 async function readAll(call, cache = new Map(), include = () => true, { records: maxRecords = CACHE_RECORDS, chars: maxChars = CACHE_CHARS } = {}) {

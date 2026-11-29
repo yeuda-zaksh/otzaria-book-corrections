@@ -22,10 +22,12 @@ function seedResolutions(storage, count) {
   }
 }
 
+// A capacity of 256 records shows the scan behaviour with small fixtures.
+const small = { records: 256 };
 test('P1-07: scans larger than the cache do not evict the cache they read', async () => {
   for (const [count, misses] of [[256, 0], [259, 3], [300, 44], [1000, 744]]) {
     const storage = createStorage(); seedResolutions(storage, count);
-    const f = counted(storage), store = createCorrectionStore(f.call);
+    const f = counted(storage), store = createCorrectionStore(f.call, { cacheLimits: small });
     await store.load();
     for (let round = 0; round < 3; round++) {
       f.calls.length = 0; await store.load();
@@ -36,7 +38,7 @@ test('P1-07: scans larger than the cache do not evict the cache they read', asyn
 
 test('P1-07: a removed record frees room, and a new record from another instance is read', async () => {
   const storage = createStorage(); seedResolutions(storage, 300);
-  const f = counted(storage), store = createCorrectionStore(f.call);
+  const f = counted(storage), store = createCorrectionStore(f.call, { cacheLimits: small });
   await store.load();
   for (let i = 0; i < 50; i++) storage.data.delete(`nc:r:id%3A1:item${i}:dismissed`);
   storage.data.set('nc:r:id%3A1:fresh:sent', { schema: 1, bookUid: 'id:1', itemKey: 'fresh', status: 'sent', at: 1000, result: { reportId: 'r' } });
@@ -46,6 +48,13 @@ test('P1-07: a removed record frees room, and a new record from another instance
   assert.ok(f.calls.filter(m => m === 'storage.get').length <= 45);
   f.calls.length = 0; await store.load();
   assert.equal(f.calls.filter(m => m === 'storage.get').length, 0, 'everything fits after the removal');
+});
+
+test('P1-07: with the default size bound, 10,000 small history records are not read again', async () => {
+  const storage = createStorage(); seedResolutions(storage, 10000);
+  const f = counted(storage), store = createCorrectionStore(f.call);
+  await store.load(); f.calls.length = 0; await store.load();
+  assert.equal(f.calls.filter(m => m === 'storage.get').length, 0);
 });
 
 const proposal = (sectionIndex, text) => ({ sectionIndex, originalSourceText: `מקור ${sectionIndex}`, originalText: `מקור ${sectionIndex}`, proposedText: text });
