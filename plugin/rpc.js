@@ -79,7 +79,7 @@ export function createRpcCall(host, { interval = 20, retryDelay = 100, sleep = m
   const call = (method, args = {}, { priority: wanted = false, signal } = {}) => new Promise((resolve, reject) => {
     const item = { method, args, resolve, reject };
     if (method === 'library.getBookContent') { enqueue(content, item, signal); pumpContent(); return; }
-    const level = wanted === 'low' ? 'low' : wanted === true || method.startsWith('storage.') || method === 'ui.setUnsavedChanges' ? 'urgent' : 'normal';
+    const level = wanted === 'low' ? 'low' : wanted === 'normal' ? 'normal' : wanted === true || method.startsWith('storage.') || method === 'ui.setUnsavedChanges' ? 'urgent' : 'normal';
     enqueue(level === 'urgent' ? urgent : level === 'low' ? low : normal, item, signal);
     pump();
   });

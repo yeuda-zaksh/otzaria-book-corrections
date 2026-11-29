@@ -1,5 +1,5 @@
 import { watch } from 'node:fs';
-import { build, MODULES } from './build.mjs';
+import { build, buildBackground, MODULES } from './build.mjs';
 
 let timer;
 let building = false;
@@ -8,7 +8,7 @@ async function rebuild() {
   if (building) { pending = true; return; }
   building = true;
   try {
-    await build();
+    await build(); await buildBackground();
     console.log('הסקריפט נבנה מחדש — אוצריא יכולה לטעון את העדכון.');
   } catch (error) {
     console.error(`הבנייה נכשלה: ${error.message}`);

@@ -52,6 +52,60 @@ for (const [pending, history] of [[0, 256], [100, 259], [500, 1000], [100, 10000
   try { planReplacements(book, { bookUid: 'id:1', changes: [] }, { query: 'מילה', replacement: 'תיבה' }); } catch { /* over the limit */ }
   rows.push(['replace preview over the 500-paragraph limit, 20,000 paragraphs', '20,000 scanned (0.3.3)', `501 scanned, ${(performance.now() - began).toFixed(1)} ms`]);
 }
+// Recovery of orphan drafts (task 19): storage reads, 0.3.3 store vs current.
+{
+  const { createFakeOtzaria } = await import('../test/fake-otzaria.mjs');
+  const { createSessionController } = await import('../plugin/correction-sessions.js');
+  for (const drafts of [1, 10, 100]) {
+    const counts = [];
+    for (const create of [createReferenceStore, createCorrectionStore]) {
+      const host = createFakeOtzaria({ books: Object.fromEntries(Array.from({ length: drafts }, (_, i) => [`id:${i + 1}`, { bookId: `ספר ${i}`, lines: ['אלף', 'בית'] }])) });
+      const storage = createStorage(), native = host.instance(storage);
+      const seed = createSessionController({ call: native, store: createCorrectionStore(native) });
+      for (let i = 1; i <= drafts; i++) {
+        const { sessionId } = await seed.begin(host.openTab(`id:${i}`));
+        host.edit(sessionId, 0, `אלף ${i}`);
+        await native('reader.endCorrectionSession', { sessionId, expectedRevision: host.sessions.get(sessionId).revision });
+      }
+      let gets = 0;
+      const call = (method, args) => { if (method === 'storage.get') gets++; return native(method, args); };
+      await createSessionController({ call, store: create(call) }).recoverOrphans();
+      counts.push(gets);
+    }
+    rows.push([`recover ${drafts} orphan drafts`, `${counts[0]} reads`, `${counts[1]} reads`]);
+  }
+}
+// Inherited paragraphs (task 19): requests and wall time with 1 ms per request.
+for (const sections of [1, 100, 500]) {
+  const results = [];
+  for (const create of [createReferenceStore, createCorrectionStore]) {
+    const storage = createStorage();
+    let requests = 0;
+    const call = async (method, args) => { requests++; await new Promise(resolve => setTimeout(resolve, 1)); return storage.call(method, args); };
+    const began = performance.now();
+    await create(call).markInherited('s', 'id:1', Array.from({ length: sections }, (_, i) => i), 1);
+    results.push(`${requests} requests, ${Math.round(performance.now() - began)} ms`);
+  }
+  rows.push([`inherited paragraphs: ${sections}`, results[0], results[1]]);
+}
+// Heap across use cycles (final gate), current code only; needs --expose-gc.
+if (typeof globalThis.gc === 'function') {
+  const { createFakeOtzaria } = await import('../test/fake-otzaria.mjs');
+  const { createSessionController } = await import('../plugin/correction-sessions.js');
+  const host = createFakeOtzaria(), storage = createStorage(), call = host.instance(storage);
+  const store = createCorrectionStore(call), controller = createSessionController({ call, store });
+  const heap = () => { globalThis.gc(); globalThis.gc(); return process.memoryUsage().heapUsed / 2 ** 20; };
+  const marks = [];
+  for (let i = 1; i <= 100; i++) {
+    const { sessionId } = await controller.begin(host.openTab('id:1'));
+    host.edit(sessionId, i % 4, `נוסח ${i} `.repeat(200));
+    await controller.ended(host.endByUser(sessionId));
+    for (const item of (await store.load()).books.get('id:1').pending) await store.resolve('id:1', item.key, 'dismissed');
+    await store.compact(await store.load(), 'id:1');
+    if (i === 10 || i === 50 || i === 100) marks.push(`${i}: ${heap().toFixed(1)} MiB`);
+  }
+  rows.push(['JS heap after edit/end/dismiss cycles', '—', marks.join(', ')]);
+}
 console.log(`Node ${process.version}, ${os.cpus()[0]?.model ?? 'cpu'} x${os.cpus().length}, ${Math.round(os.totalmem() / 2 ** 30)} GiB, ${os.platform()}`);
 console.log('| scenario | before (0.3.3) | after |\n|---|---|---|');
 for (const row of rows) console.log(`| ${row.join(' | ')} |`);

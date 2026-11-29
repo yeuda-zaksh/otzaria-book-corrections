@@ -480,7 +480,7 @@ function createRpcCall(host, { interval = 20, retryDelay = 100, sleep = ms => ne
   const call = (method, args = {}, { priority: wanted = false, signal } = {}) => new Promise((resolve, reject) => {
     const item = { method, args, resolve, reject };
     if (method === 'library.getBookContent') { enqueue(content, item, signal); pumpContent(); return; }
-    const level = wanted === 'low' ? 'low' : wanted === true || method.startsWith('storage.') || method === 'ui.setUnsavedChanges' ? 'urgent' : 'normal';
+    const level = wanted === 'low' ? 'low' : wanted === 'normal' ? 'normal' : wanted === true || method.startsWith('storage.') || method === 'ui.setUnsavedChanges' ? 'urgent' : 'normal';
     enqueue(level === 'urgent' ? urgent : level === 'low' ? low : normal, item, signal);
     pump();
   });
@@ -552,6 +552,7 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
     return result;
   }
   const metaCache = new Map(), META = [SESSION, FINAL, INTENT];
+  const details = new Map(); // cold history texts, most recently shown
   function readMeta() {
     const result = recordReads.then(() => readAll(call, metaCache, key => META.some(prefix => key.startsWith(prefix)), META_LIMITS));
     recordReads = result.catch(() => {});
@@ -680,6 +681,20 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
         throw new Error('שמירת ההצעה המאוחדת לא אומתה. רעננו לפני ניסיון נוסף.');
       }
     },
+    /** The texts of a history record kept cold (see coldRecord): read on
+     * demand, for the history cards being shown, with a small cache. */
+    async historyDetail(record) {
+      if (!record?.cold) return { originalText: record?.originalText ?? null, originalSourceText: record?.originalSourceText ?? null, proposedText: record?.proposedText ?? null };
+      const key = `${RESOLVED}${keyPart(record.bookUid)}:${record.itemKey}:${record.status}`;
+      let detail = details.get(key);
+      if (!detail) {
+        const value = await call('storage.get', { key }, { priority: 'normal' });
+        detail = { originalText: value?.originalText ?? null, originalSourceText: value?.originalSourceText ?? null, proposedText: value?.proposedText ?? null };
+        if (details.size >= 200) details.delete(details.keys().next().value);
+        details.set(key, detail);
+      }
+      return detail;
+    },
     async recordSubmission(bookUid, itemKey, reportId, status, data = {}) {
       if (!submissionStatuses.has(status)) throw new Error(`Unknown submission status ${status}`);
       await setOnce(`${SUBMISSION}${keyPart(bookUid)}:${itemKey}:${keyPart(reportId)}:${status}`,
@@ -732,14 +747,20 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
      * Submission and resolution records (the history) are never removed. */
     async compact(state, bookUid) {
       const book = state.books.get(bookUid);
-      if (!book || book.pending.length || book.conflicts.length || book.inFlight.length || !book.entries.length || book.openSessions.size) return 0;
-      const floor = book.entries.reduce((max, entry) => Math.max(max, entry.version), -Infinity);
-      await setOnce(`${FLOOR}${keyPart(bookUid)}:${floor}`, { schema: SCHEMA, bookUid, version: floor });
+      if (!book || book.pending.length || book.conflicts.length || book.inFlight.length || book.openSessions.size) return 0;
+      let floor = book.floor ?? 0;
+      if (book.entries.length) {
+        floor = book.entries.reduce((max, entry) => Math.max(max, entry.version), floor);
+        await setOnce(`${FLOOR}${keyPart(bookUid)}:${floor}`, { schema: SCHEMA, bookUid, version: floor });
+      }
+      if (!floor) return 0;
+      // Every stored version up to the floor, not only those still in the
+      // state: removals a crash interrupted after the floor (and late copies
+      // of handled versions) are inert, and are removed here.
       let removed = 0;
-      for (const entry of book.entries) {
-        if (entry.key.startsWith(MERGED)) continue; // Also contains durable resolutions.
-        if (entry.version > floor) continue;
-        try { await call('storage.remove', { key: entry.key }); removed++; } catch { /* retried next time */ }
+      for (const { key, value } of await readRecords()) {
+        if (!key.startsWith(ENTRY) || value.bookUid !== bookUid || !Number.isSafeInteger(value.version) || value.version > floor) continue;
+        try { await call('storage.remove', { key }); removed++; } catch { /* retried next time */ }
       }
       return removed;
     }
@@ -754,6 +775,17 @@ async function newestStoredVersion(readRecords, bookUid) {
         Number.isSafeInteger(value.version) && value.version > newest) newest = value.version;
   }
   return newest;
+}
+
+// Cold history: a decision that can no longer change (sent, dismissed) keeps
+// its paragraph texts only in storage. Everyday state holds its metadata;
+// the history screen reads the texts of the cards it shows (historyDetail).
+const COLD = new Set(['sent', 'dismissed']);
+function coldRecord(key, value) {
+  if (!key.startsWith(RESOLVED) || !COLD.has(value.status) ||
+      !['originalText', 'originalSourceText', 'proposedText'].some(field => field in value)) return value;
+  const { originalText, originalSourceText, proposedText, ...meta } = value;
+  return { ...meta, cold: true, textual: typeof originalText === 'string' };
 }
 
 /** A deep copy of derived state (plain objects, arrays, Maps and Sets). */
@@ -799,6 +831,7 @@ async function readAll(call, cache = new Map(), include = () => true, { records:
       if (value === undefined) {
         value = await call('storage.get', { key });
         if (value?.schema !== SCHEMA) continue;
+        value = coldRecord(key, value);
         // Shared between loads, so it is frozen; callers get copies of the merged state.
         freeze(value);
         const chars = JSON.stringify(value).length;
@@ -952,7 +985,7 @@ function computeBook(book) {
   for (const [itemKey, list] of book.resolutions) {
     const record = list.find(entry => entry.status === 'sent') ?? list.find(entry => entry.status === 'queued');
     if (!record) continue;
-    book.history.push({ key: itemKey, record, sectionIndex: record.sectionIndex ?? null, originalText: record.originalText ?? null,
+    book.history.push({ key: itemKey, record, cold: record.cold === true, sectionIndex: record.sectionIndex ?? null, originalText: record.originalText ?? null,
       originalSourceText: record.originalSourceText ?? null, proposedText: record.proposedText ?? null, title: record.title ?? null });
     if (!handledKeys.has(itemKey) && Number.isInteger(record.sectionIndex)) {
       book.handled.push({ key: itemKey, sectionIndex: record.sectionIndex, originalText: record.originalText ?? '',
@@ -1601,7 +1634,30 @@ function bookFormatRuns(raw, plain) {
   return offset === plain.length ? runs : null;
 }
 
+// Diff results by content, so a card that is built again (another screen,
+// a released list) does not diff the same paragraph again. Bounded by the
+// characters held, least recently used first out.
+const diffParts = new Map();
+let diffPartsChars = 0;
+const DIFF_PARTS_CHARS = 2 * 1024 * 1024;
+const diffPartsStats = { computed: 0 };
 function formattedDiffParts(before, after, raw) {
+  const id = `${before}\u0000${after}\u0000${raw ?? ''}`;
+  const hit = diffParts.get(id);
+  if (hit) { diffParts.delete(id); diffParts.set(id, hit); return hit.parts; }
+  const parts = computeFormattedDiffParts(before, after, raw);
+  diffPartsStats.computed++;
+  const chars = id.length * 2;
+  if (chars <= DIFF_PARTS_CHARS) {
+    diffParts.set(id, { parts, chars }); diffPartsChars += chars;
+    while (diffPartsChars > DIFF_PARTS_CHARS) {
+      const [oldest, entry] = diffParts.entries().next().value;
+      diffParts.delete(oldest); diffPartsChars -= entry.chars;
+    }
+  }
+  return parts;
+}
+function computeFormattedDiffParts(before, after, raw) {
   const runs = bookFormatRuns(raw, before), parts = [];
   const textRuns = runs?.filter(run => !run.structural) ?? [];
   let offset = 0, runIndex = 0;
@@ -2532,6 +2588,10 @@ function showScreen(name, focus = false) {
   diagnostics.record('ui.screen', { screen: name });
   screenScroll.set(currentScreen, el('panel').scrollTop ?? 0);
   if (name !== currentScreen) message();
+  // The history is the heavy hidden screen: its cards are released when it is
+  // left. The page count and scroll position (small) are kept, so reopening
+  // rebuilds the same length and returns to the same place.
+  if (currentScreen === 'history' && name !== 'history') releaseHistory();
   currentScreen = name;
   if (mainScreens.includes(name)) lastMainScreen = name;
   for (const screen of [...mainScreens, 'report', 'replace', 'logs']) el(`screen-${screen}`).hidden = screen !== name;
@@ -2721,7 +2781,7 @@ function compactIdleBooks() {
     if (!budget) break;
     const version = state.bookVersions?.get(book.bookUid);
     const id = `${book.bookUid}\u0000${version}`;
-    if (version === undefined || compacted.has(id) || !book.entries.length || book.pending.length || book.conflicts.length ||
+    if (version === undefined || compacted.has(id) || (!book.entries.length && !book.floor) || book.pending.length || book.conflicts.length ||
         book.inFlight.length || book.openSessions.size || liveFor(book.bookUid) ||
         [...controller.activeElsewhere.values()].some(meta => meta.bookUid === book.bookUid)) continue;
     compacted.add(id); budget--;
@@ -3253,7 +3313,18 @@ function historyCard(entry) {
     return row;
   }
   const { item, book } = entry, record = item.record;
-  row.append(node('h3', '', `${item.title ?? book.bookId ?? book.bookUid}${Number.isInteger(item.sectionIndex) ? ` — פסקה ${item.sectionIndex + 1}` : ''}`), typeof item.originalText === 'string' ? diffView(item.originalText, item.proposedText, item.originalSourceText, historyGroup) : node('p', 'after', item.proposedText || '(מחיקה)'),
+  let body;
+  if (item.cold) {
+    // The texts of a sent report stay in storage until its card is shown.
+    const group = historyGroup;
+    body = node(record.textual ? 'div' : 'p', record.textual ? 'diff' : 'after');
+    store.historyDetail(record).then(detail => {
+      if (group.stale) return;
+      if (record.textual) { diffJobs.push({ box: body, before: detail.originalText ?? '', after: detail.proposedText ?? '', raw: detail.originalSourceText, group }); diffTimer ??= setTimeout(runDiffJobs, 0); }
+      else body.textContent = detail.proposedText || '(מחיקה)';
+    }, () => { if (!group.stale) body.textContent = 'לא ניתן לקרוא כעת את נוסח הדיווח.'; });
+  } else body = typeof item.originalText === 'string' ? diffView(item.originalText, item.proposedText, item.originalSourceText, historyGroup) : node('p', 'after', item.proposedText || '(מחיקה)');
+  row.append(node('h3', '', `${item.title ?? book.bookId ?? book.bookUid}${Number.isInteger(item.sectionIndex) ? ` — פסקה ${item.sectionIndex + 1}` : ''}`), body,
     node('p', 'hint', `${deliveryLabel(record.result) ?? record.status} · ${new Date(record.at).toLocaleDateString('he-IL')} · ${record.result?.reportId ?? ''}`));
   return row;
 }
@@ -3269,6 +3340,12 @@ function renderHistory() {
   if (!rows.length) rows.push(node('p', 'hint', 'אין עדיין תיקונים שנשלחו.'));
   el('history-list').replaceChildren(...rows);
   queueMicrotask(extendHistory);
+}
+function releaseHistory() {
+  historyGroup.stale = true;
+  historyEntries = [];
+  el('history-list').replaceChildren();
+  renderedGroups.delete('history');
 }
 // One page per call: each scroll near the end (or a list too short to
 // scroll) adds the next page.

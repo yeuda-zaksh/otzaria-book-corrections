@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { deflateRawSync } from 'node:zlib';
-import { build } from './build.mjs';
+import { build, buildBackground } from './build.mjs';
 
 // A small ZIP writer keeps packaging independent of npm downloads and shell tools.
 function crc32(buffer) {
@@ -11,8 +11,8 @@ function crc32(buffer) {
   }
   return (crc ^ 0xffffffff) >>> 0;
 }
-await build();
-const names = ['manifest.json', 'index.html', 'background.html', 'style.css', 'app.bundle.js', 'FLUENT-ICONS-LICENSE.txt'];
+await build(); await buildBackground();
+const names = ['manifest.json', 'index.html', 'background.html', 'style.css', 'app.bundle.js', 'background.bundle.js', 'FLUENT-ICONS-LICENSE.txt'];
 const manifest = JSON.parse(await readFile('plugin/manifest.json', 'utf8'));
 const local = [], central = [];
 let offset = 0;

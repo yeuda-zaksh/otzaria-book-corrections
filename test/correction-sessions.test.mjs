@@ -339,7 +339,9 @@ test('sent history survives compaction and a reload', async () => {
   assert.ok(await plugin.store.compact(await plugin.store.load(), 'id:1') > 0);
   const reloaded = createCorrectionStore(host.instance(plugin.storage));
   const after = (await reloaded.load()).books.get('id:1');
-  assert.deepEqual(after.history.map(item => [item.sectionIndex, item.proposedText, item.record.status]), [[0, 'נשלח', 'sent']]);
+  // A sent report's texts are cold: kept in storage and read for the card shown.
+  const texts = await Promise.all(after.history.map(item => reloaded.historyDetail(item.record)));
+  assert.deepEqual(after.history.map((item, i) => [item.sectionIndex, texts[i].proposedText, item.record.status]), [[0, 'נשלח', 'sent']]);
 });
 
 test('an independent later edit in the same paragraph does not hide an earlier unsent proposal', async () => {

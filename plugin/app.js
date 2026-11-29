@@ -134,6 +134,10 @@ function showScreen(name, focus = false) {
   diagnostics.record('ui.screen', { screen: name });
   screenScroll.set(currentScreen, el('panel').scrollTop ?? 0);
   if (name !== currentScreen) message();
+  // The history is the heavy hidden screen: its cards are released when it is
+  // left. The page count and scroll position (small) are kept, so reopening
+  // rebuilds the same length and returns to the same place.
+  if (currentScreen === 'history' && name !== 'history') releaseHistory();
   currentScreen = name;
   if (mainScreens.includes(name)) lastMainScreen = name;
   for (const screen of [...mainScreens, 'report', 'replace', 'logs']) el(`screen-${screen}`).hidden = screen !== name;
@@ -323,7 +327,7 @@ function compactIdleBooks() {
     if (!budget) break;
     const version = state.bookVersions?.get(book.bookUid);
     const id = `${book.bookUid}\u0000${version}`;
-    if (version === undefined || compacted.has(id) || !book.entries.length || book.pending.length || book.conflicts.length ||
+    if (version === undefined || compacted.has(id) || (!book.entries.length && !book.floor) || book.pending.length || book.conflicts.length ||
         book.inFlight.length || book.openSessions.size || liveFor(book.bookUid) ||
         [...controller.activeElsewhere.values()].some(meta => meta.bookUid === book.bookUid)) continue;
     compacted.add(id); budget--;
@@ -855,7 +859,18 @@ function historyCard(entry) {
     return row;
   }
   const { item, book } = entry, record = item.record;
-  row.append(node('h3', '', `${item.title ?? book.bookId ?? book.bookUid}${Number.isInteger(item.sectionIndex) ? ` — פסקה ${item.sectionIndex + 1}` : ''}`), typeof item.originalText === 'string' ? diffView(item.originalText, item.proposedText, item.originalSourceText, historyGroup) : node('p', 'after', item.proposedText || '(מחיקה)'),
+  let body;
+  if (item.cold) {
+    // The texts of a sent report stay in storage until its card is shown.
+    const group = historyGroup;
+    body = node(record.textual ? 'div' : 'p', record.textual ? 'diff' : 'after');
+    store.historyDetail(record).then(detail => {
+      if (group.stale) return;
+      if (record.textual) { diffJobs.push({ box: body, before: detail.originalText ?? '', after: detail.proposedText ?? '', raw: detail.originalSourceText, group }); diffTimer ??= setTimeout(runDiffJobs, 0); }
+      else body.textContent = detail.proposedText || '(מחיקה)';
+    }, () => { if (!group.stale) body.textContent = 'לא ניתן לקרוא כעת את נוסח הדיווח.'; });
+  } else body = typeof item.originalText === 'string' ? diffView(item.originalText, item.proposedText, item.originalSourceText, historyGroup) : node('p', 'after', item.proposedText || '(מחיקה)');
+  row.append(node('h3', '', `${item.title ?? book.bookId ?? book.bookUid}${Number.isInteger(item.sectionIndex) ? ` — פסקה ${item.sectionIndex + 1}` : ''}`), body,
     node('p', 'hint', `${deliveryLabel(record.result) ?? record.status} · ${new Date(record.at).toLocaleDateString('he-IL')} · ${record.result?.reportId ?? ''}`));
   return row;
 }
@@ -871,6 +886,12 @@ function renderHistory() {
   if (!rows.length) rows.push(node('p', 'hint', 'אין עדיין תיקונים שנשלחו.'));
   el('history-list').replaceChildren(...rows);
   queueMicrotask(extendHistory);
+}
+function releaseHistory() {
+  historyGroup.stale = true;
+  historyEntries = [];
+  el('history-list').replaceChildren();
+  renderedGroups.delete('history');
 }
 // One page per call: each scroll near the end (or a list too short to
 // scroll) adds the next page.

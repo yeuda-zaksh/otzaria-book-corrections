@@ -88,3 +88,85 @@ test('P2-19: recovering 100 orphan drafts reads each stored record about once', 
   // Saving needs a check and a readback per draft; attribution reuses the record cache.
   assert.ok(gets.length < records + 4 * 100, `${gets.length} reads for ${records} records`);
 });
+
+// Task 18: compaction safety and cold history.
+async function handledBook(storage, versions = 2) {
+  const store = createCorrectionStore(storage.call);
+  for (let version = 1; version <= versions; version++) {
+    await store.saveVersion({ bookUid: 'id:1', bookId: 'ספר', libraryVersion: '1', draftId: `d${version}`, version, conflicts: [],
+      changes: [{ sectionIndex: version, originalSourceText: `מקור ${version}`, originalText: `מקור ${version}`, proposedText: `תיקון ${version}` }] });
+  }
+  for (const item of (await store.load()).books.get('id:1').pending) {
+    await store.resolve('id:1', item.key, 'sent', { result: { reportId: `r${item.sectionIndex}`, status: 'sent' }, sectionIndex: item.sectionIndex,
+      originalText: item.originalText, originalSourceText: item.originalSourceText, proposedText: item.proposedText });
+  }
+  return store;
+}
+
+test('P2-18: a crash between the floor and the removals leaves a consistent state; late copies stay inert, new versions count', async () => {
+  const storage = createStorage(), store = await handledBook(storage);
+  const before = (await store.load()).books.get('id:1');
+  // The floor is written, then every removal fails (a crash right after the floor).
+  const crashing = createCorrectionStore(async (method, args) => {
+    if (method === 'storage.remove') throw new Error('crash');
+    return storage.call(method, args);
+  });
+  assert.equal(await crashing.compact(await crashing.load(), 'id:1'), 0);
+  assert.ok([...storage.data.keys()].some(key => key.startsWith('nc:floor:')));
+  const after = (await createCorrectionStore(storage.call).load()).books.get('id:1');
+  assert.deepEqual(after.pending, []); assert.deepEqual(after.conflicts, []);
+  assert.deepEqual(after.history.map(item => item.key).sort(), before.history.map(item => item.key).sort(), 'history kept');
+  // A late copy of an already handled version (version <= floor) is inert.
+  await store.saveVersion({ bookUid: 'id:1', bookId: 'ספר', libraryVersion: '1', draftId: 'late', version: 2, conflicts: [],
+    changes: [{ sectionIndex: 9, originalSourceText: 'ישן', originalText: 'ישן', proposedText: 'ישן!' }] });
+  assert.deepEqual((await store.load()).books.get('id:1').pending, []);
+  // A real new version above the floor is kept and pending.
+  await store.saveVersion({ bookUid: 'id:1', bookId: 'ספר', libraryVersion: '1', draftId: 'new', version: 3, conflicts: [],
+    changes: [{ sectionIndex: 7, originalSourceText: 'חדש', originalText: 'חדש', proposedText: 'חדש!' }] });
+  assert.deepEqual((await store.load()).books.get('id:1').pending.map(item => item.proposedText), ['חדש!']);
+  // The next compaction completes the removals.
+  await store.resolve('id:1', (await store.load()).books.get('id:1').pending[0].key, 'dismissed');
+  assert.ok(await store.compact(await store.load(), 'id:1') > 0);
+  assert.equal([...storage.data.keys()].filter(key => key.startsWith('nc:e:')).length, 0);
+});
+
+test('P2-18: two instances: one compacts while the other loads and writes', async () => {
+  const storage = createStorage(), first = await handledBook(storage, 3), second = createCorrectionStore(storage.call);
+  const seen = (await second.load()).books.get('id:1').history.length;
+  const [removed, during] = await Promise.all([first.compact(await first.load(), 'id:1'), second.load()]);
+  assert.ok(removed > 0);
+  assert.equal(during.books.get('id:1').history.length, seen);
+  assert.deepEqual(during.books.get('id:1').pending, []);
+  await second.saveVersion({ bookUid: 'id:1', bookId: 'ספר', libraryVersion: '1', draftId: 'b', version: 4, conflicts: [],
+    changes: [{ sectionIndex: 5, originalSourceText: 'ה', originalText: 'ה', proposedText: 'ה!' }] });
+  for (const instance of [first, second]) {
+    const book = (await instance.load()).books.get('id:1');
+    assert.deepEqual(book.pending.map(item => item.proposedText), ['ה!']);
+    assert.equal(book.history.length, seen);
+  }
+});
+
+test('P2-18: sent history texts are not held by the everyday state', async () => {
+  const storage = createStorage(), store = await handledBook(storage, 3);
+  const book = (await store.load()).books.get('id:1');
+  assert.equal(book.history.length, 3);
+  for (const item of book.history) {
+    assert.equal(item.cold, true);
+    assert.equal(item.proposedText, null);
+    assert.equal('proposedText' in item.record, false);
+    assert.match((await store.historyDetail(item.record)).proposedText, /^תיקון \d$/);
+  }
+});
+
+test('P2-17: the background bundle runs a whole reader flow without the page modules', async () => {
+  const host = createFakeOtzaria(), storage = createStorage();
+  const page = await plugin({ host, storage, boot: background, variant: 'background', confirm: true,
+    sdkOverrides: { 'plugin.backgroundDone': () => true, 'feedback.hasReporterEmail': () => ({ hasEmail: true }) } });
+  const session = await editInReader(page, host, [[0, 'אלף מתוקן']]);
+  page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
+  await waitFor(() => host.acks.length > 0, 'saved and acknowledged');
+  page.emit('reader.toolbar_item_clicked', { itemId: 'send-book-corrections', bookUid: 'id:1' });
+  await waitFor(() => host.submissions.size === 1, 'sent from the background');
+  assert.equal(page.created, 0, 'no views built');
+  await waitFor(() => done(page) === 1, 'ended when idle');
+});

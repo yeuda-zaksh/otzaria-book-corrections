@@ -55,7 +55,30 @@ export function bookFormatRuns(raw, plain) {
   return offset === plain.length ? runs : null;
 }
 
+// Diff results by content, so a card that is built again (another screen,
+// a released list) does not diff the same paragraph again. Bounded by the
+// characters held, least recently used first out.
+const diffParts = new Map();
+let diffPartsChars = 0;
+const DIFF_PARTS_CHARS = 2 * 1024 * 1024;
+export const diffPartsStats = { computed: 0 };
 export function formattedDiffParts(before, after, raw) {
+  const id = `${before}\u0000${after}\u0000${raw ?? ''}`;
+  const hit = diffParts.get(id);
+  if (hit) { diffParts.delete(id); diffParts.set(id, hit); return hit.parts; }
+  const parts = computeFormattedDiffParts(before, after, raw);
+  diffPartsStats.computed++;
+  const chars = id.length * 2;
+  if (chars <= DIFF_PARTS_CHARS) {
+    diffParts.set(id, { parts, chars }); diffPartsChars += chars;
+    while (diffPartsChars > DIFF_PARTS_CHARS) {
+      const [oldest, entry] = diffParts.entries().next().value;
+      diffParts.delete(oldest); diffPartsChars -= entry.chars;
+    }
+  }
+  return parts;
+}
+function computeFormattedDiffParts(before, after, raw) {
   const runs = bookFormatRuns(raw, before), parts = [];
   const textRuns = runs?.filter(run => !run.structural) ?? [];
   let offset = 0, runIndex = 0;

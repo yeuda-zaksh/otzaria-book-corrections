@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
-import { build } from './build.mjs';
+import { build, buildBackground } from './build.mjs';
 const manifest = JSON.parse(await readFile('plugin/manifest.json', 'utf8'));
 const pkg = JSON.parse(await readFile('package.json', 'utf8'));
 assert.equal(pkg.version, manifest.version, 'package and manifest versions must match');
@@ -42,9 +42,15 @@ assert.ok(!manifest.contributes.startup.keepAlive || manifest.permissions.includ
 // The background engine loads a page without screens, stylesheet or icons.
 assert.equal(manifest.contributes.background?.entrypoint, 'background.html', 'a light background entrypoint is declared');
 const backgroundPage = await readFile('plugin/background.html', 'utf8');
-assert.ok(backgroundPage.includes('<script src="app.bundle.js"></script>'), 'the background page runs the bundle');
+assert.ok(backgroundPage.includes('<script src="background.bundle.js"></script>'), 'the background page runs the background bundle');
+const backgroundBundle = await readFile('plugin/background.bundle.js', 'utf8');
+assert.equal(await buildBackground(), backgroundBundle, 'Run npm run build and commit the generated background bundle');
+for (const name of ['function bookFormatRuns', 'function legacyParagraphChanges', 'function createDraftStorage', 'function diffBook']) {
+  assert.ok(!backgroundBundle.includes(name), `the background bundle leaves out ${name}`);
+}
 assert.ok(!/<link|<svg|<style|<button|<main/i.test(backgroundPage), 'the background page has no UI');
-assert.ok((await readFile('scripts/pack.mjs', 'utf8')).includes("'background.html'"), 'the background page is packed');
+const packed = await readFile('scripts/pack.mjs', 'utf8');
+assert.ok(packed.includes("'background.html'") && packed.includes("'background.bundle.js'"), 'the background page and its bundle are packed');
 // Acknowledge only after the plugin copy was saved (contract: "save before acknowledge").
 const keep = committed.slice(committed.indexOf('async function keep('), committed.indexOf('async function latest('));
 assert.ok(keep.indexOf('store.saveVersion') > 0 && keep.indexOf('store.saveVersion') < keep.indexOf('acknowledge('), 'save precedes acknowledge');

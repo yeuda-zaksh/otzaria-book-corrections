@@ -63,6 +63,7 @@ export function createCorrectionStore(call, { now = () => Date.now(), nonce = ()
     return result;
   }
   const metaCache = new Map(), META = [SESSION, FINAL, INTENT];
+  const details = new Map(); // cold history texts, most recently shown
   function readMeta() {
     const result = recordReads.then(() => readAll(call, metaCache, key => META.some(prefix => key.startsWith(prefix)), META_LIMITS));
     recordReads = result.catch(() => {});
@@ -191,6 +192,20 @@ export function createCorrectionStore(call, { now = () => Date.now(), nonce = ()
         throw new Error('שמירת ההצעה המאוחדת לא אומתה. רעננו לפני ניסיון נוסף.');
       }
     },
+    /** The texts of a history record kept cold (see coldRecord): read on
+     * demand, for the history cards being shown, with a small cache. */
+    async historyDetail(record) {
+      if (!record?.cold) return { originalText: record?.originalText ?? null, originalSourceText: record?.originalSourceText ?? null, proposedText: record?.proposedText ?? null };
+      const key = `${RESOLVED}${keyPart(record.bookUid)}:${record.itemKey}:${record.status}`;
+      let detail = details.get(key);
+      if (!detail) {
+        const value = await call('storage.get', { key }, { priority: 'normal' });
+        detail = { originalText: value?.originalText ?? null, originalSourceText: value?.originalSourceText ?? null, proposedText: value?.proposedText ?? null };
+        if (details.size >= 200) details.delete(details.keys().next().value);
+        details.set(key, detail);
+      }
+      return detail;
+    },
     async recordSubmission(bookUid, itemKey, reportId, status, data = {}) {
       if (!submissionStatuses.has(status)) throw new Error(`Unknown submission status ${status}`);
       await setOnce(`${SUBMISSION}${keyPart(bookUid)}:${itemKey}:${keyPart(reportId)}:${status}`,
@@ -243,14 +258,20 @@ export function createCorrectionStore(call, { now = () => Date.now(), nonce = ()
      * Submission and resolution records (the history) are never removed. */
     async compact(state, bookUid) {
       const book = state.books.get(bookUid);
-      if (!book || book.pending.length || book.conflicts.length || book.inFlight.length || !book.entries.length || book.openSessions.size) return 0;
-      const floor = book.entries.reduce((max, entry) => Math.max(max, entry.version), -Infinity);
-      await setOnce(`${FLOOR}${keyPart(bookUid)}:${floor}`, { schema: SCHEMA, bookUid, version: floor });
+      if (!book || book.pending.length || book.conflicts.length || book.inFlight.length || book.openSessions.size) return 0;
+      let floor = book.floor ?? 0;
+      if (book.entries.length) {
+        floor = book.entries.reduce((max, entry) => Math.max(max, entry.version), floor);
+        await setOnce(`${FLOOR}${keyPart(bookUid)}:${floor}`, { schema: SCHEMA, bookUid, version: floor });
+      }
+      if (!floor) return 0;
+      // Every stored version up to the floor, not only those still in the
+      // state: removals a crash interrupted after the floor (and late copies
+      // of handled versions) are inert, and are removed here.
       let removed = 0;
-      for (const entry of book.entries) {
-        if (entry.key.startsWith(MERGED)) continue; // Also contains durable resolutions.
-        if (entry.version > floor) continue;
-        try { await call('storage.remove', { key: entry.key }); removed++; } catch { /* retried next time */ }
+      for (const { key, value } of await readRecords()) {
+        if (!key.startsWith(ENTRY) || value.bookUid !== bookUid || !Number.isSafeInteger(value.version) || value.version > floor) continue;
+        try { await call('storage.remove', { key }); removed++; } catch { /* retried next time */ }
       }
       return removed;
     }
@@ -265,6 +286,17 @@ async function newestStoredVersion(readRecords, bookUid) {
         Number.isSafeInteger(value.version) && value.version > newest) newest = value.version;
   }
   return newest;
+}
+
+// Cold history: a decision that can no longer change (sent, dismissed) keeps
+// its paragraph texts only in storage. Everyday state holds its metadata;
+// the history screen reads the texts of the cards it shows (historyDetail).
+const COLD = new Set(['sent', 'dismissed']);
+function coldRecord(key, value) {
+  if (!key.startsWith(RESOLVED) || !COLD.has(value.status) ||
+      !['originalText', 'originalSourceText', 'proposedText'].some(field => field in value)) return value;
+  const { originalText, originalSourceText, proposedText, ...meta } = value;
+  return { ...meta, cold: true, textual: typeof originalText === 'string' };
 }
 
 /** A deep copy of derived state (plain objects, arrays, Maps and Sets). */
@@ -310,6 +342,7 @@ async function readAll(call, cache = new Map(), include = () => true, { records:
       if (value === undefined) {
         value = await call('storage.get', { key });
         if (value?.schema !== SCHEMA) continue;
+        value = coldRecord(key, value);
         // Shared between loads, so it is frozen; callers get copies of the merged state.
         freeze(value);
         const chars = JSON.stringify(value).length;
@@ -463,7 +496,7 @@ function computeBook(book) {
   for (const [itemKey, list] of book.resolutions) {
     const record = list.find(entry => entry.status === 'sent') ?? list.find(entry => entry.status === 'queued');
     if (!record) continue;
-    book.history.push({ key: itemKey, record, sectionIndex: record.sectionIndex ?? null, originalText: record.originalText ?? null,
+    book.history.push({ key: itemKey, record, cold: record.cold === true, sectionIndex: record.sectionIndex ?? null, originalText: record.originalText ?? null,
       originalSourceText: record.originalSourceText ?? null, proposedText: record.proposedText ?? null, title: record.title ?? null });
     if (!handledKeys.has(itemKey) && Number.isInteger(record.sectionIndex)) {
       book.handled.push({ key: itemKey, sectionIndex: record.sectionIndex, originalText: record.originalText ?? '',

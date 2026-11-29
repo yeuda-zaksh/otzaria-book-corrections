@@ -124,13 +124,33 @@ async function scenario(seed) {
   return storage;
 }
 
+const COLD_FIELDS = ['originalText', 'originalSourceText', 'proposedText', 'cold', 'textual'];
+function withoutColdTexts(value, cold = false) {
+  if (Array.isArray(value)) return value.map(item => withoutColdTexts(item, cold));
+  if (value instanceof Map) return new Map([...value].map(([key, item]) => [key, withoutColdTexts(item, cold)]));
+  if (value instanceof Set || value === null || typeof value !== 'object') return value;
+  const isCold = cold || ((value.status === 'sent' || value.status === 'dismissed') && 'itemKey' in value) || value.fromHistory === true;
+  const copy = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (isCold && COLD_FIELDS.includes(key)) continue;
+    // A history item's texts come from its (cold) record.
+    copy[key] = withoutColdTexts(item, key === 'history' ? 'history' : false);
+  }
+  return copy;
+}
 test('P1-08/09: the current store equals the 0.3.3 store on 300 varied scenarios', async () => {
   let pending = 0, conflicts = 0, history = 0;
   for (let seed = 1; seed <= 300; seed++) {
     const storage = await scenario(seed);
     const expected = (await createReferenceStore(storage.call).load()).books;
-    const actual = (await createCorrectionStore(storage.call).load()).books;
-    assert.deepEqual(actual, expected, `seed ${seed}`);
+    const current = createCorrectionStore(storage.call), actual = (await current.load()).books;
+    // Texts of sent and dismissed decisions are cold (read on demand); the
+    // rest must be identical, and on-demand reads return the same texts.
+    for (const [uid, book] of expected) for (const [index, item] of book.history.entries()) {
+      const detail = await current.historyDetail(actual.get(uid).history[index].record);
+      assert.deepEqual([detail.originalText, detail.originalSourceText, detail.proposedText], [item.originalText, item.originalSourceText, item.proposedText], `seed ${seed} history texts`);
+    }
+    assert.deepEqual(withoutColdTexts(actual), withoutColdTexts(expected), `seed ${seed}`);
     for (const book of actual.values()) { pending += book.pending.length; conflicts += book.conflicts.length; history += book.history.length; }
   }
   // The scenarios really exercise the merge rules.

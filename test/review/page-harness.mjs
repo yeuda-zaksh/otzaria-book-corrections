@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import { webcrypto } from 'node:crypto';
-import { build } from '../../scripts/build.mjs';
+import { build, buildBackground } from '../../scripts/build.mjs';
 import { createCorrectionStore } from '../../plugin/correction-store.js';
 import { createFakeOtzaria, createStorage } from '../fake-otzaria.mjs';
 
@@ -24,8 +24,8 @@ class Element {
   get allText() { return [...this.walk()].map(item => item.textContent).join(' '); }
 }
 const strip = line => line.replace(/<[^>]*>/g, '');
-async function plugin({ host, storage, confirm = true, boot = {}, permissions = ['reader.local_edit'], autoBoot = true, sdkOverrides = {} }) {
-  const bundle = await build();
+async function plugin({ host, storage, confirm = true, boot = {}, permissions = ['reader.local_edit'], autoBoot = true, sdkOverrides = {}, variant = 'page' }) {
+  const bundle = variant === 'background' ? await buildBackground() : await build();
   const elements = new Map(), listeners = new Map(), rpcCalls = [];
   let booted = false, created = 0;
   const el = id => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); };
