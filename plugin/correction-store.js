@@ -55,7 +55,7 @@ export function createCorrectionStore(call, { now = () => Date.now(), nonce = ()
   // Derived state per book, reused while the book's record keys are unchanged.
   // Callers receive copies, never these objects.
   const bookCache = new Map();
-  let fingerprint = 0, historyFingerprint = 0, lastBooks = '';
+  let fingerprint = 0, historyFingerprint = 0, lastBooks = '', bookVersion = 0;
   let recordReads = Promise.resolve();
   function readRecords() {
     const result = recordReads.then(() => readAll(call, recordCache));
@@ -197,7 +197,7 @@ export function createCorrectionStore(call, { now = () => Date.now(), nonce = ()
         if (!groups.has(uid)) groups.set(uid, []);
         groups.get(uid).push(record);
       }
-      const books = new Map();
+      const books = new Map(), bookVersions = new Map();
       let changed = false, historyChanged = false;
       for (const [uid, list] of groups) {
         // Listing order is part of the result (first resolution wins), so it is part of the signature.
@@ -206,11 +206,11 @@ export function createCorrectionStore(call, { now = () => Date.now(), nonce = ()
         if (cached?.signature !== signature) {
           const history = list.filter(record => record.key.startsWith(RESOLVED)).map(record => record.key).join('\n');
           changed = true; historyChanged ||= cached?.history !== history;
-          cached = { signature, history, book: mergeRecords(list).books.get(uid) ?? null };
+          cached = { signature, history, book: mergeRecords(list).books.get(uid) ?? null, version: ++bookVersion };
           store.stats.booksComputed++;
           bookCache.set(uid, cached);
         }
-        if (cached.book) books.set(cached.book.bookUid, clone(cached.book));
+        if (cached.book) { books.set(cached.book.bookUid, clone(cached.book)); bookVersions.set(cached.book.bookUid, cached.version); }
       }
       for (const uid of [...bookCache.keys()]) {
         if (!groups.has(uid)) { historyChanged ||= !!bookCache.get(uid).history; bookCache.delete(uid); changed = true; }
@@ -219,7 +219,8 @@ export function createCorrectionStore(call, { now = () => Date.now(), nonce = ()
       if (order !== lastBooks) { lastBooks = order; changed = true; }
       if (changed) fingerprint++;
       if (historyChanged) historyFingerprint++;
-      return { books, fingerprint: `s${fingerprint}`, historyFingerprint: `h${historyFingerprint}` };
+      // bookVersions: changes exactly when that book's content does (for per-book views).
+      return { books, bookVersions, fingerprint: `s${fingerprint}`, historyFingerprint: `h${historyFingerprint}` };
     },
     /** Removes only versions that are fully handled, after writing a floor that
      * makes the removal (and any late duplicate of those versions) inert.

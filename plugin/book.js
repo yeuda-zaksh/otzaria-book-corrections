@@ -39,7 +39,8 @@ async function request(call, method, args, signal) {
   let listener;
   try {
     return await Promise.race([
-      call(method, args),
+      // The signal also drops the request from the plugin's queue if it has not started.
+      call(method, args, { signal }),
       new Promise((_, reject) => {
         listener = () => reject(new DOMException('הטעינה בוטלה.', 'AbortError'));
         signal.addEventListener('abort', listener, { once: true });

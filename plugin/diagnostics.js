@@ -12,6 +12,8 @@ export function createDiagnostics(rawCall, { now = () => Date.now(),
   let started = false, timer = null, writing = Promise.resolve(), sequence = 0, persistenceFailed = false, filesAvailable = true;
   // Bumped by every recorded event; a flush whose version is already stored writes nothing.
   let version = 0, storedVersion = -1;
+  // Log upkeep never takes the request slot kept for saving a draft.
+  const lowCall = (method, args) => rawCall(method, args, { priority: 'low' });
   const validTime = value => Number.isFinite(value) && Math.abs(value) <= 8640000000000000;
   const token = value => typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,100}$/.test(value) ? value : undefined;
   const fields = new Set(['method', 'request', 'attempt', 'code', 'name', 'status', 'durationMs', 'delayMs',
@@ -80,28 +82,28 @@ export function createDiagnostics(rawCall, { now = () => Date.now(),
     /** Remove log runs beyond the retention limit (storage and file mirror). */
     async maintain() {
       try {
-        const listed = await rawCall('storage.list');
+        const listed = await lowCall('storage.list');
         const keys = (Array.isArray(listed) ? listed : []).filter(k => typeof k === 'string' && k.startsWith(LOG_PREFIX) && k !== key);
         const older = [];
         for (const other of keys) {
-          const value = await rawCall('storage.get', { key: other });
+          const value = await lowCall('storage.get', { key: other });
           if (value?.schema === 1 && Array.isArray(value.entries)) older.push({ key: other, at: validTime(value.updatedAt) ? value.updatedAt : 0 });
         }
         older.sort((a, b) => b.at - a.at);
         for (const item of older.slice(maxInstances - 1)) {
-          await rawCall('storage.remove', { key: item.key });
+          await lowCall('storage.remove', { key: item.key });
           const oldId = item.key.slice(LOG_PREFIX.length);
           if (/^[a-zA-Z0-9_-]{1,80}$/.test(oldId)) {
-            try { await rawCall('fs.deleteEntry', { path: `logs/${oldId}.json` }); } catch { /* Optional mirror. */ }
+            try { await lowCall('fs.deleteEntry', { path: `logs/${oldId}.json` }); } catch { /* Optional mirror. */ }
           }
         }
       } catch { persistenceFailed = true; }
       try {
-        const listed = await rawCall('fs.listDir', { path: 'logs' });
+        const listed = await lowCall('fs.listDir', { path: 'logs' });
         const previous = (listed?.entries ?? []).filter(e => e?.type === 'file' &&
           /^logs\/[a-zA-Z0-9_-]{1,80}\.json$/.test(e.path) && e.path !== `logs/${id}.json`);
         previous.sort((a, b) => (Date.parse(b.modified) || 0) - (Date.parse(a.modified) || 0));
-        for (const file of previous.slice(maxInstances - 1)) await rawCall('fs.deleteEntry', { path: file.path });
+        for (const file of previous.slice(maxInstances - 1)) await lowCall('fs.deleteEntry', { path: file.path });
       } catch { /* Folder may not exist until the first flush. */ }
     },
     /** Counts a high-frequency event without a log entry or a write. */
@@ -142,11 +144,11 @@ export function createDiagnostics(rawCall, { now = () => Date.now(),
         storedVersion = version;
         const value = { schema: 1, id, updatedAt: now(), entries: [...entries], counters: Object.fromEntries(counters) };
         try {
-          await rawCall('storage.set', { key, value });
+          await lowCall('storage.set', { key, value });
           persistenceFailed = false;
         } catch { persistenceFailed = true; add('log.persist_failed', {}, false); }
         if (filesAvailable) {
-          try { await rawCall('fs.writeFile', { path: `logs/${id}.json`, content: JSON.stringify(value, null, 2) }); }
+          try { await lowCall('fs.writeFile', { path: `logs/${id}.json`, content: JSON.stringify(value, null, 2) }); }
           catch (error) { filesAvailable = false; add('log.file_unavailable', { code: token(error?.code) ?? 'unknown' }, false); }
         }
       });

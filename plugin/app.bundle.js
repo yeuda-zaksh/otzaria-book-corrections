@@ -177,7 +177,8 @@ async function request(call, method, args, signal) {
   let listener;
   try {
     return await Promise.race([
-      call(method, args),
+      // The signal also drops the request from the plugin's queue if it has not started.
+      call(method, args, { signal }),
       new Promise((_, reject) => {
         listener = () => reject(new DOMException('הטעינה בוטלה.', 'AbortError'));
         signal.addEventListener('abort', listener, { once: true });
@@ -398,14 +399,22 @@ function createDraftStorage(call, idFactory, { indexKey = 'book-session', readKe
   return { read, write };
 }
 
-function createRpcCall(host, { interval = 20, retryDelay = 100, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), onRetry = () => {} } = {}) {
-  const urgent = [], normal = [];
+// Priorities: `urgent` (storage and unsaved-change state: saving a draft),
+// `normal` (user actions and background reads) and `low` (diagnostics). At
+// most four requests run; normal and low together take at most three, so one
+// slot is always left for a save. Low work starts only when no normal work
+// waits. A queued request whose signal aborts is dropped before it starts;
+// a started one is never assumed cancelled in the host.
+function createRpcCall(host, { interval = 20, retryDelay = 100, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  now = () => Date.now(), onRetry = () => {}, contentLimit = 4 } = {}) {
+  const urgent = [], normal = [], low = [];
   let running = 0, background = 0, pumping = false;
-  let startGate = Promise.resolve(), hasStarted = false;
+  let startGate = Promise.resolve(), lastStart = -Infinity;
+  // Starts are spaced by `interval`; after a longer pause the next one starts at once.
   function reserveStart() {
     const ready = startGate.then(async () => {
-      if (hasStarted) await sleep(interval);
-      hasStarted = true;
+      if (now() - lastStart < interval) await sleep(interval);
+      lastStart = now();
     });
     startGate = ready.catch(() => {});
     return ready;
@@ -433,13 +442,22 @@ function createRpcCall(host, { interval = 20, retryDelay = 100, sleep = ms => ne
       throw error;
     }
   }
+  const abortError = () => new DOMException('הבקשה בוטלה.', 'AbortError');
+  function enqueue(queue, item, signal) {
+    if (signal?.aborted) { item.reject(abortError()); return; }
+    queue.push(item);
+    signal?.addEventListener('abort', () => {
+      const at = queue.indexOf(item);
+      if (at >= 0) { queue.splice(at, 1); item.reject(abortError()); }
+    }, { once: true });
+  }
   async function pump() {
     if (pumping) return;
     pumping = true;
     try {
-      while (running < 4 && (urgent.length || (background < 3 && normal.length))) {
+      while (running < 4 && (urgent.length || (background < 3 && (normal.length || low.length)))) {
         const priority = urgent.length > 0;
-        const item = (priority ? urgent : normal).shift();
+        const item = (priority ? urgent : normal.length ? normal : low).shift();
         running++; if (!priority) background++;
         // Space request starts, not completions. Slow library reads cannot
         // occupy the slot reserved for persistence and unsaved-change state.
@@ -449,15 +467,25 @@ function createRpcCall(host, { interval = 20, retryDelay = 100, sleep = ms => ne
       }
     } finally { pumping = false; }
   }
-  return (method, args = {}, { priority: foreground = false } = {}) => {
-    // Content chunks are explicitly exempt in the host; section maps and writes are not.
-    if (method === 'library.getBookContent') return invoke(method, args, false);
-    return new Promise((resolve, reject) => {
-      const priority = foreground || method.startsWith('storage.') || method === 'ui.setUnsavedChanges';
-      (priority ? urgent : normal).push({ method, args, resolve, reject });
-      pump();
-    });
-  };
+  // Content chunks are exempt from pacing in the host, but bounded here.
+  const content = [];
+  let contentRunning = 0;
+  function pumpContent() {
+    while (contentRunning < contentLimit && content.length) {
+      const item = content.shift();
+      contentRunning++;
+      invoke(item.method, item.args, false).then(item.resolve, item.reject).finally(() => { contentRunning--; pumpContent(); });
+    }
+  }
+  const call = (method, args = {}, { priority: wanted = false, signal } = {}) => new Promise((resolve, reject) => {
+    const item = { method, args, resolve, reject };
+    if (method === 'library.getBookContent') { enqueue(content, item, signal); pumpContent(); return; }
+    const level = wanted === 'low' ? 'low' : wanted === true || method.startsWith('storage.') || method === 'ui.setUnsavedChanges' ? 'urgent' : 'normal';
+    enqueue(level === 'urgent' ? urgent : level === 'low' ? low : normal, item, signal);
+    pump();
+  });
+  call.stats = () => ({ running, background, contentRunning, queued: { urgent: urgent.length, normal: normal.length, low: low.length, content: content.length } });
+  return call;
 }
 
 // Durable plugin copy of Otzaria correction drafts (contract 0.9.99).
@@ -516,7 +544,7 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
   // Derived state per book, reused while the book's record keys are unchanged.
   // Callers receive copies, never these objects.
   const bookCache = new Map();
-  let fingerprint = 0, historyFingerprint = 0, lastBooks = '';
+  let fingerprint = 0, historyFingerprint = 0, lastBooks = '', bookVersion = 0;
   let recordReads = Promise.resolve();
   function readRecords() {
     const result = recordReads.then(() => readAll(call, recordCache));
@@ -658,7 +686,7 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
         if (!groups.has(uid)) groups.set(uid, []);
         groups.get(uid).push(record);
       }
-      const books = new Map();
+      const books = new Map(), bookVersions = new Map();
       let changed = false, historyChanged = false;
       for (const [uid, list] of groups) {
         // Listing order is part of the result (first resolution wins), so it is part of the signature.
@@ -667,11 +695,11 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
         if (cached?.signature !== signature) {
           const history = list.filter(record => record.key.startsWith(RESOLVED)).map(record => record.key).join('\n');
           changed = true; historyChanged ||= cached?.history !== history;
-          cached = { signature, history, book: mergeRecords(list).books.get(uid) ?? null };
+          cached = { signature, history, book: mergeRecords(list).books.get(uid) ?? null, version: ++bookVersion };
           store.stats.booksComputed++;
           bookCache.set(uid, cached);
         }
-        if (cached.book) books.set(cached.book.bookUid, clone(cached.book));
+        if (cached.book) { books.set(cached.book.bookUid, clone(cached.book)); bookVersions.set(cached.book.bookUid, cached.version); }
       }
       for (const uid of [...bookCache.keys()]) {
         if (!groups.has(uid)) { historyChanged ||= !!bookCache.get(uid).history; bookCache.delete(uid); changed = true; }
@@ -680,7 +708,8 @@ function createCorrectionStore(call, { now = () => Date.now(), nonce = () => `${
       if (order !== lastBooks) { lastBooks = order; changed = true; }
       if (changed) fingerprint++;
       if (historyChanged) historyFingerprint++;
-      return { books, fingerprint: `s${fingerprint}`, historyFingerprint: `h${historyFingerprint}` };
+      // bookVersions: changes exactly when that book's content does (for per-book views).
+      return { books, bookVersions, fingerprint: `s${fingerprint}`, historyFingerprint: `h${historyFingerprint}` };
     },
     /** Removes only versions that are fully handled, after writing a floor that
      * makes the removal (and any late duplicate of those versions) inert.
@@ -2167,6 +2196,8 @@ function createDiagnostics(rawCall, { now = () => Date.now(),
   let started = false, timer = null, writing = Promise.resolve(), sequence = 0, persistenceFailed = false, filesAvailable = true;
   // Bumped by every recorded event; a flush whose version is already stored writes nothing.
   let version = 0, storedVersion = -1;
+  // Log upkeep never takes the request slot kept for saving a draft.
+  const lowCall = (method, args) => rawCall(method, args, { priority: 'low' });
   const validTime = value => Number.isFinite(value) && Math.abs(value) <= 8640000000000000;
   const token = value => typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,100}$/.test(value) ? value : undefined;
   const fields = new Set(['method', 'request', 'attempt', 'code', 'name', 'status', 'durationMs', 'delayMs',
@@ -2235,28 +2266,28 @@ function createDiagnostics(rawCall, { now = () => Date.now(),
     /** Remove log runs beyond the retention limit (storage and file mirror). */
     async maintain() {
       try {
-        const listed = await rawCall('storage.list');
+        const listed = await lowCall('storage.list');
         const keys = (Array.isArray(listed) ? listed : []).filter(k => typeof k === 'string' && k.startsWith(LOG_PREFIX) && k !== key);
         const older = [];
         for (const other of keys) {
-          const value = await rawCall('storage.get', { key: other });
+          const value = await lowCall('storage.get', { key: other });
           if (value?.schema === 1 && Array.isArray(value.entries)) older.push({ key: other, at: validTime(value.updatedAt) ? value.updatedAt : 0 });
         }
         older.sort((a, b) => b.at - a.at);
         for (const item of older.slice(maxInstances - 1)) {
-          await rawCall('storage.remove', { key: item.key });
+          await lowCall('storage.remove', { key: item.key });
           const oldId = item.key.slice(LOG_PREFIX.length);
           if (/^[a-zA-Z0-9_-]{1,80}$/.test(oldId)) {
-            try { await rawCall('fs.deleteEntry', { path: `logs/${oldId}.json` }); } catch { /* Optional mirror. */ }
+            try { await lowCall('fs.deleteEntry', { path: `logs/${oldId}.json` }); } catch { /* Optional mirror. */ }
           }
         }
       } catch { persistenceFailed = true; }
       try {
-        const listed = await rawCall('fs.listDir', { path: 'logs' });
+        const listed = await lowCall('fs.listDir', { path: 'logs' });
         const previous = (listed?.entries ?? []).filter(e => e?.type === 'file' &&
           /^logs\/[a-zA-Z0-9_-]{1,80}\.json$/.test(e.path) && e.path !== `logs/${id}.json`);
         previous.sort((a, b) => (Date.parse(b.modified) || 0) - (Date.parse(a.modified) || 0));
-        for (const file of previous.slice(maxInstances - 1)) await rawCall('fs.deleteEntry', { path: file.path });
+        for (const file of previous.slice(maxInstances - 1)) await lowCall('fs.deleteEntry', { path: file.path });
       } catch { /* Folder may not exist until the first flush. */ }
     },
     /** Counts a high-frequency event without a log entry or a write. */
@@ -2297,11 +2328,11 @@ function createDiagnostics(rawCall, { now = () => Date.now(),
         storedVersion = version;
         const value = { schema: 1, id, updatedAt: now(), entries: [...entries], counters: Object.fromEntries(counters) };
         try {
-          await rawCall('storage.set', { key, value });
+          await lowCall('storage.set', { key, value });
           persistenceFailed = false;
         } catch { persistenceFailed = true; add('log.persist_failed', {}, false); }
         if (filesAvailable) {
-          try { await rawCall('fs.writeFile', { path: `logs/${id}.json`, content: JSON.stringify(value, null, 2) }); }
+          try { await lowCall('fs.writeFile', { path: `logs/${id}.json`, content: JSON.stringify(value, null, 2) }); }
           catch (error) { filesAvailable = false; add('log.file_unavailable', { code: token(error?.code) ?? 'unknown' }, false); }
         }
       });
@@ -2951,14 +2982,46 @@ function renderLive() {
 }
 // Like Otzaria's TextCorrectionDiffView: one bordered box, removed words
 // struck through on errorContainer, added words bold on primaryContainer.
-function diffView(before, after, raw) {
-  const box = node('div', 'diff');
-  appendFormattedDiff(box, before ?? '', after ?? '', raw);
-  // A long paragraph scrolls inside the box; start at the first change.
+// A long paragraph scrolls inside its box, starting at the first change. All
+// boxes of one render are measured together, then moved together (one
+// layout pass instead of one per card).
+const scrollBoxes = [];
+function settleScroll(box) {
+  if (scrollBoxes.push(box) > 1) return;
   queueMicrotask(() => {
-    const first = box.querySelector?.('del, ins');
-    if (first && box.scrollHeight > box.clientHeight) box.scrollTop = Math.max(0, first.offsetTop - box.offsetTop - 24);
+    const boxes = scrollBoxes.splice(0);
+    const moves = boxes.map(item => {
+      const first = item.querySelector?.('del, ins');
+      return first && item.scrollHeight > item.clientHeight ? Math.max(0, first.offsetTop - item.offsetTop - 24) : null;
+    });
+    boxes.forEach((item, index) => { if (moves[index] !== null) item.scrollTop = moves[index]; });
   });
+}
+// Deferred diffs (long lists) are computed in slices of about 8 ms, so many
+// medium paragraphs never make one long task. A job whose list was rebuilt
+// is dropped.
+const diffJobs = [];
+let diffTimer = null;
+function runDiffJobs() {
+  diffTimer = null;
+  const began = Date.now();
+  while (diffJobs.length && Date.now() - began < 8) {
+    const job = diffJobs.shift();
+    if (job.group.stale) continue;
+    appendFormattedDiff(job.box, job.before, job.after, job.raw);
+    settleScroll(job.box);
+  }
+  if (diffJobs.length) diffTimer = setTimeout(runDiffJobs, 0);
+}
+function diffView(before, after, raw, group = null) {
+  const box = node('div', 'diff');
+  if (group) {
+    diffJobs.push({ box, before: before ?? '', after: after ?? '', raw, group });
+    diffTimer ??= setTimeout(runDiffJobs, 0);
+    return box;
+  }
+  appendFormattedDiff(box, before ?? '', after ?? '', raw);
+  settleScroll(box);
   return box;
 }
 function changeView(item) {
@@ -2967,14 +3030,47 @@ function changeView(item) {
   if (item.proposedText === '') view.append(node('p', 'hint', '(מחיקת הפסקה)'));
   return view;
 }
+// A book card depends on the book's content (its version), on the live
+// session of that book and on which sessions are live or open elsewhere
+// (the "uncertain" note). Another book, a new tab or a revision of another
+// book reuses the card and its DOM: focus, selection and scroll stay put.
+const bookCards = new Map(); // bookUid -> { signature, card, actions }
+function bookCardSignature(book, live, liveSessions) {
+  const sections = live ? live.snapshot.changes.map(change => change.sectionIndex).join(',') : '';
+  return `${state.bookVersions?.get(book.bookUid) ?? state.fingerprint}|${live?.snapshot.sessionId ?? ''}:${sections}|${liveSessions}`;
+}
 function renderBooks() {
   const cards = [];
   let pendingCount = 0, conflictCount = 0;
+  const liveSessions = JSON.stringify([[...controller.sessions.values()].filter(item => !item.ended).map(item => item.snapshot.sessionId).sort(),
+    [...controller.activeElsewhere.values()].map(meta => meta.bookUid).sort()]);
+  const seen = new Set();
   for (const book of state.books.values()) {
     pendingCount += book.pending.length;
     conflictCount += book.conflicts.length;
     if (!book.pending.length && !book.conflicts.length) continue;
-    const card = node('article', 'card'), live = liveFor(book.bookUid);
+    const live = liveFor(book.bookUid), signature = bookCardSignature(book, live, liveSessions);
+    seen.add(book.bookUid);
+    let cached = bookCards.get(book.bookUid);
+    if (cached?.signature !== signature) {
+      const actions = [], previous = buildingActions;
+      buildingActions = actions;
+      try { cached = { signature, card: bookCard(book, live), actions }; } finally { buildingActions = previous; }
+      bookCards.set(book.bookUid, cached);
+    }
+    buildingActions?.push(...cached.actions);
+    cards.push(cached.card);
+  }
+  for (const uid of [...bookCards.keys()]) if (!seen.has(uid)) bookCards.delete(uid);
+  if (!cards.length) cards.push(node('p', 'hint', 'אין תיקונים שממתינים לשליחה.'));
+  el('pending-count').textContent = [pendingCount ? `${pendingCount} ממתינים` : '', conflictCount ? `${conflictCount} דורשים החלטה` : ''].filter(Boolean).join(' · ');
+  const list = el('book-list');
+  // Only a changed list is replaced; reused cards keep their place in the DOM.
+  if (list.children.length !== cards.length || cards.some((card, index) => list.children[index] !== card)) list.replaceChildren(...cards);
+}
+function bookCard(book, live) {
+  {
+    const card = node('article', 'card');
     card.append(node('h3', '', book.bookId ?? book.bookUid));
     if (book.pending.length) {
       const header = node('div', 'row');
@@ -3018,11 +3114,8 @@ function renderBooks() {
         view.append(actions); card.append(view);
       }
     }
-    cards.push(card);
+    return card;
   }
-  if (!cards.length) cards.push(node('p', 'hint', 'אין תיקונים שממתינים לשליחה.'));
-  el('pending-count').textContent = [pendingCount ? `${pendingCount} ממתינים` : '', conflictCount ? `${conflictCount} דורשים החלטה` : ''].filter(Boolean).join(' · ');
-  el('book-list').replaceChildren(...cards);
 }
 function renderLegacy() {
   const cards = [];
@@ -3068,25 +3161,48 @@ function renderLegacy() {
   el('legacy-area').hidden = !cards.length;
   el('legacy-list').replaceChildren(...cards);
 }
-function renderHistory() {
-  const rows = [];
-  // Built from resolution records, which compaction never removes.
-  for (const book of state.books.values()) for (const item of book.history) {
-    const record = item.record;
-    const row = node('article', 'card');
-    row.append(node('h3', '', `${item.title ?? book.bookId ?? book.bookUid}${Number.isInteger(item.sectionIndex) ? ` — פסקה ${item.sectionIndex + 1}` : ''}`), typeof item.originalText === 'string' ? diffView(item.originalText, item.proposedText, item.originalSourceText) : node('p', 'after', item.proposedText || '(מחיקה)'),
-      node('p', 'hint', `${deliveryLabel(record.result) ?? record.status} · ${new Date(record.at).toLocaleDateString('he-IL')} · ${record.result?.reportId ?? ''}`));
-    rows.push(row);
-  }
-  for (const item of legacyHistory) {
-    const row = node('article', 'card');
+// The history can grow without bound: its cards are built a page at a time,
+// the next page when the list's end comes near while scrolling, so the number
+// of cards follows what was viewed and not the whole history.
+const HISTORY_PAGE = 40;
+let historyEntries = [], historyShown = 0, historyGroup = { stale: false };
+function historyCard(entry) {
+  const row = node('article', 'card');
+  if (entry.legacy) {
+    const item = entry.legacy;
     row.append(node('h3', '', `${item.title} — ${item.location ?? ''}`), node('p', 'after', item.submission?.proposed || '(מחיקה)'),
       node('p', 'hint', `נשלח בגרסה הקודמת · ${new Date(item.sentAt).toLocaleDateString('he-IL')} · ${item.id}`));
-    rows.push(row);
+    return row;
   }
-  el('history-count').textContent = rows.length ? String(rows.length) : '';
+  const { item, book } = entry, record = item.record;
+  row.append(node('h3', '', `${item.title ?? book.bookId ?? book.bookUid}${Number.isInteger(item.sectionIndex) ? ` — פסקה ${item.sectionIndex + 1}` : ''}`), typeof item.originalText === 'string' ? diffView(item.originalText, item.proposedText, item.originalSourceText, historyGroup) : node('p', 'after', item.proposedText || '(מחיקה)'),
+    node('p', 'hint', `${deliveryLabel(record.result) ?? record.status} · ${new Date(record.at).toLocaleDateString('he-IL')} · ${record.result?.reportId ?? ''}`));
+  return row;
+}
+function renderHistory() {
+  historyGroup.stale = true; historyGroup = { stale: false };
+  // Built from resolution records, which compaction never removes.
+  historyEntries = [];
+  for (const book of state.books.values()) for (const item of book.history) historyEntries.push({ item, book });
+  for (const item of legacyHistory) historyEntries.push({ legacy: item });
+  el('history-count').textContent = historyEntries.length ? String(historyEntries.length) : '';
+  historyShown = Math.min(historyEntries.length, Math.max(HISTORY_PAGE, historyShown));
+  const rows = historyEntries.slice(0, historyShown).map(historyCard);
   if (!rows.length) rows.push(node('p', 'hint', 'אין עדיין תיקונים שנשלחו.'));
   el('history-list').replaceChildren(...rows);
+  queueMicrotask(extendHistory);
+}
+// One page per call: each scroll near the end (or a list too short to
+// scroll) adds the next page.
+function extendHistory() {
+  const panel = el('panel');
+  if (currentScreen !== 'history' || historyShown >= historyEntries.length ||
+      panel.scrollHeight - panel.scrollTop - panel.clientHeight > 1200) return;
+  const next = historyEntries.slice(historyShown, historyShown + HISTORY_PAGE);
+  historyShown += next.length;
+  el('history-list').append(...next.map(historyCard));
+  // A page that still leaves the list unscrollable is followed by the next.
+  if (panel.scrollHeight - panel.clientHeight <= 0) queueMicrotask(extendHistory);
 }
 function renderSettings() {
   el('marks-toggle').checked = marksOn;
@@ -3119,11 +3235,17 @@ function render() {
     item.snapshot.sessionId, item.snapshot.revision, item.snapshot.draft?.version, item.snapshot.draft?.persisted,
     item.snapshot.draft?.displaced, item.snapshot.draft?.error, item.snapshot.changes.length]),
     [...controller.activeElsewhere.values()], openTabs]);
+  // Book cards depend on live sessions' shown paragraphs, not on tabs,
+  // revisions or draft flags; legacy cards only on which books are live.
+  const active = [...controller.sessions.values()].filter(item => !item.ended);
+  const booksKey = JSON.stringify([active.map(item => [item.snapshot.sessionId, item.snapshot.bookUid, item.snapshot.changes.map(change => change.sectionIndex)]),
+    [...controller.activeElsewhere.values()].map(meta => meta.bookUid)]);
+  const liveBooks = active.map(item => item.snapshot.bookUid).sort().join('\n');
   // Hidden screens keep their old signature and are rebuilt when opened.
   if (shown === 'work') {
     renderGroup('live', liveKey, renderLive);
-    renderGroup('books', `${state.fingerprint ?? ''}:${liveKey}`, renderBooks);
-    renderGroup('legacy', `${state.fingerprint ?? ''}:${liveKey}:${legacySignature}`, renderLegacy);
+    renderGroup('books', `${state.fingerprint ?? ''}:${booksKey}`, renderBooks);
+    renderGroup('legacy', `${state.fingerprint ?? ''}:${liveBooks}:${legacySignature}`, renderLegacy);
   }
   if (shown === 'history') renderGroup('history', `${state.historyFingerprint ?? ''}:${legacySignature}`, renderHistory);
   renderControls();
@@ -3161,6 +3283,7 @@ async function initializePage(boot) {
   else if (!report?.saved && el('status').textContent === 'טוען…') message();
 }
 // Read the choice now: run() renders first, which resets the box to the stored value.
+el('panel').addEventListener('scroll', () => { if (currentScreen === 'history') extendHistory(); }, { passive: true });
 el('marks-toggle').addEventListener('change', event => { const enabled = event.target.checked; run(() => setMarks(enabled)); });
 for (const [index, screen] of mainScreens.entries()) {
   el(`nav-${screen}`).addEventListener('click', () => showScreen(screen));
