@@ -68,7 +68,7 @@ jobs:
           path: plugin
           publish: 'false'
           fail-on-warnings: 'true'
-          app-version: '0.9.98.2'
+          app-version: '0.9.98.4'
           spec-url: 'https://raw.githubusercontent.com/Otzaria/otzaria/1b9f23664bd2f97423f0b788e203d558c2a208b9/docs/plugin-sdk/spec.json'
       - run: npm run pack
       - name: Read version

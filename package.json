@@ -1,6 +1,6 @@
 {
   "name": "otzaria-book-corrections",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "scripts": { "build": "node scripts/build.mjs", "dev": "node scripts/watch.mjs", "check": "node scripts/check.mjs", "test": "node --test test/*.test.mjs test/review/*.test.mjs", "test:browser": "node scripts/browser-test.mjs", "test:browser:attached": "node test/browser/smoke.mjs", "pack": "node scripts/pack.mjs", "bench": "node --expose-gc scripts/bench.mjs", "qa": "npm run check && npm test && npm run test:browser && npm run pack" }
