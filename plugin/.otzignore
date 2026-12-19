@@ -1,3 +1,4 @@
-# Source modules are compiled into the classic browser bundle.
+# Source modules are compiled into the classic browser bundles.
 *.js
 !app.bundle.js
+!background.bundle.js
