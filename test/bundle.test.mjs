@@ -66,7 +66,7 @@ test('bundle policy: Otzaria 0.9.98.3 with correction APIs, no direct network pa
   for (const method of ['reader.beginCorrectionSession', 'reader.acknowledgeCorrectionDraft', 'reader.listCorrectionDrafts',
     'reader.getCorrectionDraft', 'feedback.submitBookCorrection', 'requireTextCorrection']) assert.ok(bundle.includes(method), method);
   assert.ok(!bundle.includes('network.fetchStream'));
-  assert.ok(!bundle.includes('forceFreeText: true }') || bundle.includes('confirm('), 'free text only behind a confirmation');
+  assert.ok(!bundle.includes('forceFreeText: true'), 'free-text book reports are never sent');
 });
 
 test('a context click before plugin.boot begins the session on the clicked tab after boot', async () => {

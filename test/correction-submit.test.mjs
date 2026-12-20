@@ -47,16 +47,19 @@ test('structured submission requires text_correction and records sent status', a
   assert.equal(host.submissions.size, 1);
 });
 
-test('text_correction_unavailable needs an explicit decision; nothing is sent or resolved', async () => {
+test('text_correction_unavailable sends nothing and resolves nothing; there is no free-text fallback', async () => {
   const host = createFakeOtzaria(), { call, store, book } = await stored(host);
   host.textCorrectionUnavailable = true;
   const result = await submitItem({ call, store, book, item: book.pending[0] });
   assert.equal(result.status, 'needs_decision');
   assert.equal(host.submissions.size, 0);
   assert.equal((await reload(store)).pending.length, 1);
-  const free = await submitItem({ call, store, book, item: (await reload(store)).pending[0], freeText: true });
-  assert.equal(free.status, 'sent');
-  assert.equal(host.submissions.get(free.record.reportId).params.requireTextCorrection, undefined);
+  // Even if a caller still passes freeText, the request stays a structured correction.
+  const again = await submitItem({ call, store, book, item: (await reload(store)).pending[0], freeText: true });
+  assert.equal(again.status, 'needs_decision');
+  assert.equal(host.submissions.size, 0);
+  assert.equal(submissionParams(book, book.pending[0], 'r', { freeText: true }).requireTextCorrection, true);
+  assert.equal(submissionParams(book, book.pending[0], 'r').forceFreeText, undefined);
 });
 
 // The site answers correction_supported: true for email_only routing too, so
@@ -128,4 +131,23 @@ test('a changed source blocks sending and keeps the proposal', async () => {
 test('a paragraph split (line break in the proposal) is carried to the host unchanged', () => {
   const range = correctionRange({ originalText: 'אבג דהו', originalSourceText: 'אבג דהו', proposedText: 'אבג\nדהו' });
   assert.deepEqual(range, { sourceStart: 3, sourceEnd: 4, original: ' ', proposed: '\n' });
+});
+
+test('a pure insertion is anchored to a neighbouring word, never sent with empty original text', () => {
+  const check = (originalText, proposedText, expected) => {
+    const range = correctionRange({ originalText, originalSourceText: originalText, proposedText });
+    assert.ok(range.original.length > 0, 'original text is anchored');
+    assert.equal(originalText.slice(range.sourceStart, range.sourceEnd), range.original);
+    assert.equal(originalText.slice(0, range.sourceStart) + range.proposed + originalText.slice(range.sourceEnd), proposedText);
+    if (expected) assert.equal(range.original, expected);
+  };
+  check('אבג דהו', 'אבג זזז דהו', 'אבג ');
+  check('אבג דהו', 'אבג דהוז');
+  check('אבג דהו', 'ז אבג דהו', 'אבג');
+  check('אבג', 'אבגד');
+  // HTML source: still anchored and unique in the raw text.
+  const raw = { originalText: 'בית גימל', originalSourceText: '<b>בית</b> גימל', proposedText: 'בית גימל א' };
+  const range = correctionRange(raw);
+  assert.ok(range.original.length > 0);
+  assert.equal(raw.originalSourceText.indexOf(range.original), raw.originalSourceText.lastIndexOf(range.original));
 });

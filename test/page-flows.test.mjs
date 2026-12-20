@@ -322,3 +322,17 @@ test('page: while reading, a change made by another instance is redrawn', async 
   page.emit('reader.current_ref_changed', { currentRef: 'x' });
   await waitFor(() => marked(host).length === 0, 'cleared after the reading position changed');
 });
+
+test('page: when no structured correction can be made, nothing is sent, no free-text question is asked and the proposal stays', async () => {
+  const host = createFakeOtzaria(), storage = createStorage();
+  const page = await plugin({ host, storage, confirm: true });
+  const session = await editInReader(page, host, [[0, 'אלף מתוקן']]);
+  page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
+  await waitFor(() => /שלח הכל/.test(page.el('book-list').allText), 'pending');
+  host.textCorrectionUnavailable = true;
+  await clickWhenReady(page, 'book-list', 'שלח הכל');
+  await waitFor(() => /לא נשלח דבר/.test(page.el('status').allText), 'explained');
+  assert.equal(host.submissions.size, 0, 'nothing sent');
+  assert.equal(host.confirms ?? undefined, undefined, 'no free-text question');
+  assert.equal((await createCorrectionStore(host.instance(storage)).load()).books.get('id:1').pending.length, 1, 'proposal kept');
+});

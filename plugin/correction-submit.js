@@ -24,14 +24,27 @@ function insideTag(raw, index) {
 export function correctionRange(change) {
   const plain = change.originalText, raw = change.originalSourceText;
   const { start, end, insert } = minimalRange(plain, change.proposedText);
+  // Otzaria (dev, issue 7003) accepts book reports only as corrections of
+  // existing source text: an empty `original` (a pure insertion) carries no
+  // anchored text, so it is widened to a neighbouring word below.
+  const anchored = plain.trim() !== '';
   const usable = (a, b) => {
     const original = plain.slice(a, b);
-    if (raw === plain) return original.length > 0 || a === b;
+    if (raw === plain) return original.length > 0 || !anchored;
     if (!original || original.includes('<') || original.includes('&')) return false;
     const at = raw.indexOf(original);
     return at >= 0 && at === raw.lastIndexOf(original) && !insideTag(raw, at);
   };
   let a = start, b = end;
+  if (a === b && anchored) {
+    // Prefer the word before the insertion point (with the space between);
+    // at the start of the paragraph, the word after it.
+    while (a > 0 && /\s/.test(plain[a - 1])) a--;
+    while (a > 0 && !/\s/.test(plain[a - 1])) a--;
+    if (a === b) { while (b < plain.length && /\s/.test(plain[b])) b++; while (b < plain.length && !/\s/.test(plain[b])) b++; }
+    if (a > 0 && low.test(plain[a])) a--;
+    if (b < plain.length && low.test(plain[b])) b++;
+  }
   for (let step = 0; step <= 128 && !usable(a, b); step++) {
     if (a > 0) a--; if (b < plain.length) b++;
     if (a > 0 && low.test(plain[a])) a--;
@@ -42,15 +55,16 @@ export function correctionRange(change) {
   return { sourceStart: a, sourceEnd: b, original: plain.slice(a, b), proposed: plain.slice(a, start) + insert + plain.slice(end, b) };
 }
 
-export function submissionParams(book, item, reportId, { freeText = false } = {}) {
+export function submissionParams(book, item, reportId) {
   const range = correctionRange(item);
   return { reportId, bookId: book.bookId, bookUid: book.bookUid, sectionIndex: item.sectionIndex,
     snapshots: [{ index: item.sectionIndex, text: item.originalText }],
     original: range.original, proposed: range.proposed, sourceStart: range.sourceStart, sourceEnd: range.sourceEnd,
     details: `הצעת תיקון בפסקה ${item.sectionIndex + 1}. נשלח באמצעות תוסף תיקוני ספרים.`,
     allowQueue: true,
-    // Free text only on the user's explicit decision; never a silent fallback.
-    ...(freeText ? {} : { requireTextCorrection: true }) };
+    // Otzaria removed free-text book reports (issue 7003): the site routes them to
+    // email only, outside the correction queue. Never sent, not even on consent.
+    requireTextCorrection: true };
 }
 
 // correctionSupported only says the site did not reject a text_correction; the
@@ -73,16 +87,16 @@ export const legacyDeliveryLabel = () => 'נשלח בגרסה הקודמת — �
 
 /** Sends one stored proposal. An attempt record is written first, so after a
  * timeout or restart the same report ID is reused and Otzaria deduplicates. */
-export async function submitItem({ call, store, book, item, freeText = false }) {
+export async function submitItem({ call, store, book, item }) {
   if (item.resolution) return { status: 'already', record: item.resolution };
   const reportId = reportIdFor(item.key, item.generation ?? 0);
   // Detected conflict without the user's consent: nothing is sent, and the
   // same question is asked again after a refusal or a restart.
   if (item.idConflict) return { status: 'id_conflict', reportId };
-  await store.recordSubmission(book.bookUid, item.key, reportId, 'attempt', { freeText });
+  await store.recordSubmission(book.bookUid, item.key, reportId, 'attempt');
   let result;
   try {
-    result = await call('feedback.submitBookCorrection', submissionParams(book, item, reportId, { freeText }));
+    result = await call('feedback.submitBookCorrection', submissionParams(book, item, reportId));
   } catch (error) {
     const code = codeOf(error);
     if (code === 'text_correction_unavailable') return { status: 'needs_decision', reportId };

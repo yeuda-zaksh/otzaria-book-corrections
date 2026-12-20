@@ -476,6 +476,7 @@ async function sendItems(bookUid, keys) {
     if (!saved.saved) throw new Error('שמירת התיקונים עדיין לא הושלמה. נסו שוב לאחר שמירת הטיוטה.');
   }
   let sent = 0, queued = 0, kept = 0, book = null, queue = [], at = 0;
+  const unstructured = [];
   const wanted = new Set(keys);
   // One storage read per batch; re-read only after an ID conflict changed an item.
   const load = async () => {
@@ -491,7 +492,6 @@ async function sendItems(bookUid, keys) {
   for (;;) {
     const item = queue[at++];
     if (!item) break;
-    const attempt = async freeText => submitItem({ call, store, book, item, freeText });
     const peers = samePeers(book, item);
     if (peers.length > 1 && peers[0] === item && !await confirm('כמה הצעות לאותה פסקה', `לפסקה ${item.sectionIndex + 1} יש ${peers.length} הצעות נפרדות. אם יישלחו בנפרד, אחרי שהאתר יחיל את הראשונה ייתכן שהאחרות יידחו כי נוסח הפסקה השתנה. מומלץ לאחד אותן קודם („איחוד לדיווח אחד”). לשלוח בנפרד בכל זאת?`)) {
       kept += peers.length; wanted.delete(item.sectionIndex);
@@ -500,10 +500,11 @@ async function sendItems(bookUid, keys) {
     if (uncertain(item, bookUid) && !await confirm('תיקון שמצבו בקורא אינו ידוע', `העריכה שבה נוצר התיקון לפסקה ${item.sectionIndex + 1} הסתיימה בלי שהתוסף קיבל את מצבה הסופי. ייתכן שהתיקון בוטל בקורא. לשלוח אותו בכל זאת?`)) {
       kept++; wanted.delete(item.sectionIndex); continue;
     }
-    let result = await attempt(false);
+    let result = await submitItem({ call, store, book, item });
     if (result.status === 'needs_decision') {
-      const free = await confirm('התיקון דורש בדיקה ידנית', `אוצריא לא הצליחה להכין תיקון מובנה לפסקה ${item.sectionIndex + 1}. זה עשוי לקרות בשינוי שחוצה תגיות עיצוב, בפסקה ארוכה מדי או בפיצול פסקה לשורות (ירידת שורה). אפשר לשלוח את המקור וההצעה כדיווח חופשי לבדיקה ידנית; אופן הטיפול תלוי במקור הספר ובשרת. לשלוח לבדיקה ידנית? ביטול ישאיר את ההצעה שמורה.`);
-      result = free ? await attempt(true) : { status: 'kept' };
+      // No free-text fallback: a structured correction anchored to the source is the only kind sent.
+      unstructured.push(item.sectionIndex + 1);
+      result = { status: 'kept' };
     }
     if (result.status === 'id_conflict') {
       const again = await confirm('מזהה הדיווח כבר בשימוש', 'דיווח עם אותו מזהה ותוכן שונה כבר קיים בתור של אוצריא או באתר. ייתכן שהוא כבר נשלח. ליצור דיווח חדש עם מזהה חדש?');
@@ -519,6 +520,7 @@ async function sendItems(bookUid, keys) {
   const parts = [];
   if (sent) parts.push(`${sent} נשלחו דרך אוצריא`); if (queued) parts.push(`${queued} נשמרו בתור של אוצריא וטרם נשלחו לאתר`);
   if (kept) parts.push(`${kept} נשארו לטיפול`);
+  if (unstructured.length) parts.push(`בפסקאות ${unstructured.join(', ')} אוצריא לא הצליחה להכין תיקון מובנה, ולכן לא נשלח דבר וההצעה נשמרה. זה עשוי לקרות בשינוי שחוצה תגיות עיצוב, בפסקה ארוכה מדי או בפיצול פסקה לשורות (ירידת שורה). ערכו את הפסקה בקורא בשינוי קטן יותר ונסו שוב`);
   if (parts.length) notify(parts.join('; ') + '.', kept > 0 && !sent && !queued);
   // Remove fully handled versions only when no live session can still add to them.
   if (!liveFor(bookUid)) await store.compact(await store.load(), bookUid).catch(() => 0);
@@ -609,9 +611,10 @@ function legacyCovered(change, savedChanges) {
 async function sendLegacyReport(draft, report) {
   await ensureEmail();
   const bookUid = draft.bookUid ?? `legacy:${draft.bookId}`;
-  if (report.submission.forceFreeText && !await confirm('שליחה לבדיקה ידנית', 'הדיווח הזה הוכן בגרסה הקודמת כדיווח חופשי עם המקור וההצעה. אופן הטיפול בו תלוי במקור הספר ובשרת. לשלוח לבדיקה ידנית?')) return;
+  // Free-text reports are no longer sent (Otzaria removed them, issue 7003).
+  if (report.submission.forceFreeText) throw new Error('הדיווח הזה הוכן בגרסה הקודמת כדיווח חופשי, ודיווח חופשי אינו נשלח עוד. העבירו את התיקון לקורא ותקנו אותו שם, או סמנו אותו כטופל.');
   const { allowQueue, forceFreeText, ...submission } = report.submission;
-  const params = { ...submission, allowQueue: true, ...(forceFreeText ? { forceFreeText: true } : { requireTextCorrection: true }) };
+  const params = { ...submission, allowQueue: true, requireTextCorrection: true };
   await store.recordSubmission(bookUid, report.key, report.reportId, 'attempt');
   let result;
   try { result = await call('feedback.submitBookCorrection', params); }
