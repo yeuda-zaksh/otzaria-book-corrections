@@ -250,6 +250,28 @@ test('page: a reader click in a background instance opens editing without switch
 const marked = host => [...(host.highlights?.values() ?? [])].map(mark => `${mark.sectionIndex}:${mark.range.exactText}`).sort();
 const withMarks = ['reader.local_edit', 'reader.highlight'];
 
+test('page: a reader click in a background instance does not wait for the stored history', async () => {
+  const host = createFakeOtzaria(), storage = createStorage();
+  const store = createCorrectionStore(host.instance(storage));
+  await store.saveVersion({ bookUid: 'id:1', bookId: 'ספר', changes: [], draft: { draftId: 'old', version: 1, conflicts: [] } }, { sessionId: 'earlier' });
+  const history = new Set(storage.data.keys()), contract = host.instance(storage), calls = [];
+  let release, finished = false;
+  const held = new Promise(resolve => { release = resolve; });
+  const tabId = host.openTab('id:1');
+  const page = await plugin({ host, storage, boot: { app: { runMode: 'background' } }, overrides: {
+    'storage.get': async args => { if (history.has(args.key)) { await held; finished = true; } return contract('storage.get', args); },
+    'reader.listCorrectionDrafts': args => { calls.push('recover'); return contract('reader.listCorrectionDrafts', args); },
+    'reader.beginCorrectionSession': args => { calls.push('begin'); return contract('reader.beginCorrectionSession', args); }
+  } });
+  page.emit('contextMenu.itemClicked', { itemId: 'correct-book', selection: { tabId } });
+  try {
+    await waitFor(() => host.sessions.size === 1, 'editor opened while the history is still being read');
+    assert.equal(finished, false, 'no history record was answered yet');
+    assert.deepEqual(calls, ['recover', 'begin'], 'orphan drafts are taken over before a new session exists');
+  } finally { release(); } // a held read would keep the page's idle timers alive
+  await waitFor(() => finished, 'history read afterwards');
+});
+
 test('page: a saved proposal is marked green on the words it replaces; sending removes the mark', async () => {
   const host = createFakeOtzaria(), storage = createStorage();
   host.books['id:1'].lines[2] = 'דלת הא וו זין';

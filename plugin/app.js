@@ -23,7 +23,7 @@ diagnostics = createDiagnostics(rawCall, { deferMaintenance: true });
 const call = diagnostics.wrap(rawCall);
 const store = createCorrectionStore(call);
 let state = { books: new Map() }, legacy = { drafts: [], failures: [] }, legacyHistory = [], openTabs = [];
-let busy = false, renderQueued = false, statusTimer, startInitialization, initialized, embedded = null;
+let busy = false, initializing = false, renderQueued = false, statusTimer, startInitialization, initialized, embedded = null;
 // A reader click wakes a background instance (app.run_on_startup) without
 // leaving the book; it has no visible page, so its messages go to Otzaria.
 let background = false;
@@ -58,7 +58,7 @@ function scheduleFinish() {
   finishTimer = setTimeout(finishIfIdle, BACKGROUND_IDLE_MS);
 }
 function backgroundIdle() {
-  return !busy && !operationsPending && !reloading && !queuedRound && !controller.busy && !controller.editing && marks.drawn.size === 0;
+  return !initializing && !busy && !operationsPending && !reloading && !queuedRound && !controller.busy && !controller.editing && marks.drawn.size === 0;
 }
 async function finishIfIdle() {
   finishTimer = null;
@@ -428,9 +428,17 @@ async function tabForToolbar(event) {
 // A click on a closed plugin can arrive before plugin.boot: wait for it.
 const initializationStarted = new Promise(resolve => { startInitialization = resolve; });
 const afterBoot = task => initializationStarted.then(() => initialized).then(task);
+// Opening the editor needs no stored history, only that orphan drafts were
+// taken over first (a new session would otherwise be credited with them).
+// Reading the history costs one paced request per record, so a background
+// instance lets the editor open before it.
+let markEditable;
+const editable = new Promise(resolve => { markEditable = resolve; });
+const beforeHistory = task => initializationStarted.then(() => Promise.race([editable, initialized])).then(task);
 function requestEdit(event, fromToolbar) {
   if (!['correct-book', 'correct-selection', 'send-book-corrections'].includes(event?.itemId)) return;
-  afterBoot(() => run(async () => {
+  const wait = event.itemId === 'send-book-corrections' ? afterBoot : beforeHistory;
+  wait(() => run(async () => {
     if (event.itemId === 'send-book-corrections') {
       await refreshTabs();
       const candidates = openTabs.filter(tab => sameBook(tab, event));
@@ -958,8 +966,8 @@ function render() {
 // Actions wait for initialization (afterBoot), so the controls show it as busy:
 // otherwise a click queued behind it looks accepted and later finds them disabled.
 async function initialize(boot) {
-  busy = true;
-  try { await initializePage(boot); } finally { busy = false; render(); scheduleFinish(); }
+  busy = initializing = true;
+  try { await initializePage(boot); } finally { busy = initializing = false; render(); scheduleFinish(); }
 }
 async function initializePage(boot) {
   background = boot?.app?.runMode === 'background';
@@ -978,10 +986,13 @@ async function initializePage(boot) {
   } else if (Array.isArray(permissions) && !background && !permissions.includes('app.run_on_startup')) {
     message('כדי ש„תיקון הספר בקורא” יפתח את העריכה בלי לעבור לדף התוסף, אשרו לתוסף בניהול התוספים את ההרשאה להפעלה ברקע.');
   }
+  const recover = () => controller.recoverOrphans().catch(error => { message(errorText(error), true); return null; });
+  let report = null;
+  if (background) { report = await recover(); markEditable(); }
   await reload({ legacy: true });
   refreshQueued().catch(error => diagnostics.error('queued.error', error));
   await refreshTabs();
-  const report = await controller.recoverOrphans().catch(error => { message(errorText(error), true); return null; });
+  if (!background) report = await recover();
   if (report?.saved) message(`נקלטו ${report.saved} טיוטות שנשמרו באוצריא מעריכה קודמת.`, false, 6000);
   if (report?.failed.length) message(`לא ניתן היה לקלוט ${report.failed.length} טיוטות; הן נשארו באוצריא וייקלטו בפעם הבאה.`, true);
   else if (!report?.saved && el('status').textContent === 'טוען…') message();
