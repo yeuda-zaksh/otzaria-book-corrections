@@ -14,7 +14,7 @@ async function seed(host, storage, bookUid = 'id:1') {
 }
 const send = (page, payload, context = false) => page.emit(context ? 'contextMenu.itemClicked' : 'reader.toolbar_item_clicked', { itemId: 'send-book-corrections', ...payload });
 
-test('QA: closed-plugin send arriving before boot confirms once, submits once and stays in reader', async () => {
+test('QA: closed-plugin send arriving before boot submits once, without asking, and stays in reader', async () => {
   const host = createFakeOtzaria(), storage = createStorage();
   const store = await seed(host, storage);
   const page = await plugin({ host, storage, boot: background, autoBoot: false });
@@ -24,21 +24,10 @@ test('QA: closed-plugin send arriving before boot confirms once, submits once an
   page.start();
   await waitFor(() => host.shownMessages?.some(text => /נשלחו דרך אוצריא/.test(text)), 'background delivery summary');
   assert.equal(host.submissions.size, 1);
-  assert.deepEqual(host.confirms, ['שליחת תיקוני הספר']);
+  assert.equal(host.confirms?.length ?? 0, 0);
   assert.equal(host.activations ?? 0, 0);
   assert.equal((await store.load()).books.get('id:1').pending.length, 0);
   assert.equal(page.rpcCalls.filter(({ method }) => method === 'feedback.submitBookCorrection').length, 1);
-});
-
-test('QA: refusal from reader context menu keeps the proposal and sends nothing', async () => {
-  const host = createFakeOtzaria(), storage = createStorage();
-  const store = await seed(host, storage);
-  const page = await plugin({ host, storage, boot: background, confirm: false });
-  send(page, { selection: { bookUid: 'id:1' } }, true);
-  await waitFor(() => host.confirms?.length === 1 && !page.el('refresh').disabled, 'refusal completed');
-  assert.equal(host.submissions.size, 0);
-  assert.equal((await store.load()).books.get('id:1').pending.length, 1);
-  assert.equal(page.rpcCalls.filter(({ method }) => method === 'feedback.submitBookCorrection').length, 0);
 });
 
 test('QA: currentId selects the right book even when two books have the same title', async () => {
@@ -80,16 +69,6 @@ test('QA: an unknown book never submits another book with the same title', async
   await waitFor(() => host.shownMessages?.some(text => /אין תיקונים ממתינים/.test(text)), 'unknown book notice');
   assert.equal(host.submissions.size, 0);
   assert.equal(host.confirms?.length ?? 0, 0);
-});
-
-test('QA: ending from the page removes the successfully saved live-session card', async () => {
-  const host = createFakeOtzaria(), storage = createStorage();
-  const page = await plugin({ host, storage });
-  await editInReader(page, host, [[0, 'תיקון לסיום']]);
-  await clickWhenReady(page, 'live-list', 'סיום עריכה');
-  await waitFor(() => /העריכה הסתיימה והתיקונים נקלטו/.test(page.el('status').textContent), 'ended and saved');
-  await waitFor(() => !/ממתין לשמירה|פסקאות מתוקנות/.test(page.el('live-list').allText), 'saved session card cleared');
-  assert.match(page.el('book-list').allText, /תיקון לסיום/);
 });
 
 test('QA: plugin storage failure prevents submission and preserves the native draft', async () => {

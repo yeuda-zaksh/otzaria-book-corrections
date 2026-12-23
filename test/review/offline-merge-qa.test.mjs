@@ -58,12 +58,12 @@ test('QA offline merge: compaction preserves resolutions against late originals'
   assert.deepEqual(await pending(createCorrectionStore(f.storage.call)), []);
   assert([...f.storage.data.keys()].some(key => key.startsWith('nc:merged:')));
 });
-test('QA offline merge page: enabled with reader closed, saves without opening or submitting', async () => {
+test('QA offline merge page: sending with the reader closed merges and submits one report', async () => {
   const f = await fixture(), host = createFakeOtzaria({ books: { [uid]: { bookId: 'QA', lines: [original] } } });
   const page = await plugin({ host, storage: f.storage });
-  await clickWhenReady(page, 'book-list', 'איחוד לדיווח אחד');
-  await waitFor(() => /אוחדו ונשמרו בתוסף/.test(page.el('status').textContent), 'offline merge completed');
-  assert.deepEqual(await pending(f.store), ['ALPHA beta GAMMA']);
-  assert.equal(host.tabs.size, 0); assert.equal(host.sessions.size, 0); assert.equal(host.submissions.size, 0);
-  assert(!page.rpcCalls.some(c => /beginCorrectionSession|restoreCorrectionDraft|submitBookCorrection|activateTab|openBook/.test(c.method)));
+  await clickWhenReady(page, 'book-list', 'שלח');
+  await waitFor(() => host.submissions.size === 1 && /נשלחו דרך אוצריא/.test(page.el('status').textContent), 'merged report sent');
+  assert.deepEqual(await pending(f.store), []);
+  assert.equal(host.tabs.size, 0); assert.equal(host.sessions.size, 0);
+  assert(!page.rpcCalls.some(c => /beginCorrectionSession|restoreCorrectionDraft|activateTab|openBook|showConfirm/.test(c.method)));
 });

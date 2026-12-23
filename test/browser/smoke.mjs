@@ -79,9 +79,10 @@ await call('Page.enable');
 await call('Page.addScriptToEvaluateOnNewDocument', { source: `${contractModel}
 window.mockHandlers = {};
 const lines = Array.from({ length: 40 }, (_, i) => 'פסקה ' + (i + 1) + ' בספר הבדיקה');
-lines[1] = '<b>בית</b> גימל';
+lines[1] = '<b>בית</b> <i>גימל</i>';
 lines[10] = '<b>פסקה 11</b> <i>בספר הבדיקה</i>';
-window.host = createFakeOtzaria({ books: { 'id:1': { bookId: 'ספר הבדיקה', lines } } });
+const pair = ['אלף בית גימל דלת', 'אלף בית גימל דלת'];
+window.host = createFakeOtzaria({ books: { 'id:1': { bookId: 'ספר הבדיקה', lines }, 'id:2': { bookId: 'ספר שני', lines: pair }, 'id:3': { bookId: 'ספר שלישי', lines: pair } } });
 window.storage = createStorage();
 // 0.2.2 workspace (schema 2 inline) and an Otzaria draft whose end event was lost.
 const original = lines.map(line => line.replace(/<[^>]*>/g, '')).join('\\n');
@@ -100,7 +101,7 @@ window.legacyKeys = [...storage.data.keys()];
 window.legacyBefore = JSON.stringify([...storage.data]);
 const draft = { draftId: 'd-id:1', bookUid: 'id:1', bookId: 'ספר הבדיקה', version: 7, acked: null, content: true, libraryVersion: '1', updatedAt: 1,
   changes: Array.from({ length: 12 }, (_, i) => ({ sectionIndex: 10 + i, originalSourceText: lines[10 + i], originalText: lines[10 + i].replace(/<[^>]*>/g, ''), proposedText: lines[10 + i].replace(/<[^>]*>/g, '') + ' — מתוקן' })),
-  conflicts: [{ sectionIndex: 2, originalSourceText: lines[2], originalText: lines[2], proposedText: 'פסקה 3 מוצעת', reason: 'displaced' },
+  conflicts: [{ sectionIndex: 1, originalSourceText: lines[1], originalText: 'בית גימל', proposedText: 'בית גימל מוצע', reason: 'displaced' },
     { sectionIndex: 3, originalSourceText: 'נוסח ישן', originalText: 'נוסח ישן', proposedText: 'נוסח חדש', reason: 'source_changed' }] };
 host.drafts.set(draft.draftId, draft); host.nextVersion = 8;
 window.tab = host.openTab('id:1');
@@ -116,6 +117,7 @@ const extra = {
     openTabs: [...host.tabs].map(([tabId, bookUid]) => ({ tabId, bookUid, id: 1, bookId: 'ספר הבדיקה', book: 'ספר הבדיקה', type: 'text',
     correctionSessionId: [...host.sessions.values()].find(s => !s.ended && s.tabId === tabId)?.sessionId ?? null })) }),
   'reader.activateTab': ({ index }) => { window.activated = index; return true; },
+  'reader.openBook': args => { (window.opened ??= []).push(args); return true; },
   'library.getBookDetails': ({ bookUid }) => ({ source: 'library', type: 'text', bookUid, lineCount: host.books[bookUid].lines.length }),
   'library.getBookContent': ({ bookUid, offset, limit }) => host.books[bookUid].lines.join(String.fromCharCode(10)).slice(offset, offset + limit),
   // Native reader maps can see empty placeholders outside the loaded range.
@@ -159,36 +161,29 @@ await new Promise(done => setTimeout(done, 100));
 assert.equal(await evaluate('rpc.length'), 0, 'no RPC before boot');
 await evaluate("booted = true; mockHandlers['plugin.boot']({ theme })");
 await waitFor("[...host.sessions.values()].some(s => s.tabId === tab) && window.activated === 0", 'session on the clicked tab');
-await waitFor("document.querySelectorAll('#book-list .change').length === 14", 'discovered draft rendered');
-const boot = await evaluate(`({ acked: host.drafts.get('d-id:1').acked, pending: document.querySelectorAll('#book-list .change:not(.conflict)').length,
+await waitFor("/12 תיקונים ממתינים לשליחה/.test(document.getElementById('book-list').textContent)", 'discovered draft rendered');
+const boot = await evaluate(`({ acked: host.drafts.get('d-id:1').acked, cards: document.querySelectorAll('#book-list .card').length,
   conflicts: [...document.querySelectorAll('#book-list .conflict .reason')].map(item => item.textContent),
-  legacy: !document.getElementById('legacy-area').hidden, legacyUnchanged: JSON.stringify([...storage.data].filter(([k]) => legacyKeys.includes(k))) === legacyBefore,
+  removed: ['nav-history', 'nav-settings', 'nav-work', 'screen-replace', 'screen-history', 'marks-toggle', 'legacy-area', 'live-list', 'refresh'].filter(id => document.getElementById(id)),
+  legacyUnchanged: JSON.stringify([...storage.data].filter(([k]) => legacyKeys.includes(k))) === legacyBefore,
   background: getComputedStyle(document.body).backgroundColor })`);
 assert.equal(boot.acked, 7, 'acknowledged after the plugin copy was saved');
-assert.equal(boot.pending, 12);
+assert.equal(boot.cards, 1, 'one card per book');
 assert.deepEqual(boot.conflicts, ['עריכה שלא נשמרה בחלון שאיבד את הבעלות על הספר', 'המקור השתנה מאז התיקון']);
-assert.equal(boot.legacy, true);
+assert.deepEqual(boot.removed, [], 'the removed screens are gone');
 assert.equal(boot.legacyUnchanged, true, '0.2.2 keys untouched');
 assert.equal(boot.background, 'rgb(20, 18, 24)', 'dark theme');
 await themed('dark');
-// The already-sent 0.2.2 report is shown, honestly, without a send action.
-const legacySent = await evaluate(`(() => { const card = [...document.querySelectorAll('#legacy-list .card')].find(item => item.querySelector('h3').textContent === 'ספר ישן');
-  return { text: card?.textContent ?? '', send: !!card?.querySelector('[data-focus-key^="legacy-send:"]') }; })()`);
-assert.match(legacySent.text, /legacy-sent-1/);
-assert.match(legacySent.text, /נשלח בגרסה הקודמת — סטטוס הטיפול באתר אינו ידוע/);
-assert.doesNotMatch(legacySent.text, /אושר באתר|התקבל באתר/);
-assert.equal(legacySent.send, false, 'no send action for a sent 0.2.2 report');
 
-// Light theme from the host event.
 await theme('light');
 assert.equal(await evaluate('getComputedStyle(document.body).backgroundColor'), 'rgb(255, 251, 254)');
-assert.equal(await evaluate("document.getElementById('screen-history').hidden && document.getElementById('screen-settings').hidden && document.getElementById('screen-report').hidden"), true, 'home shows only work');
-assert.equal(await evaluate("document.querySelectorAll('[data-icon] svg path').length >= 4 && document.querySelectorAll('[data-icon] image').length === 0"), true, 'navigation uses theme-aware vector icons');
+assert.equal(await evaluate("document.getElementById('screen-report').hidden && document.getElementById('screen-logs').hidden && !document.getElementById('screen-work').hidden"), true, 'home shows the list');
 assert.equal(await evaluate("document.getElementById('pending-count').textContent"), '12 ממתינים · 2 דורשים החלטה');
+assert.equal(await evaluate("document.getElementById('send-all').hidden"), true, 'no send-all for one book');
 const formatting = await evaluate(`(() => { const box = document.querySelector('#book-list .diff');
   return { bold: getComputedStyle(box.querySelector('.book-b')).fontWeight, italic: getComputedStyle(box.querySelector('.book-i')).fontStyle, images: box.querySelectorAll('img,script,iframe').length, text: box.textContent }; })()`);
 assert.equal(formatting.bold, '700'); assert.equal(formatting.italic, 'italic'); assert.equal(formatting.images, 0);
-assert.match(formatting.text, /פסקה 11/);
+assert.match(formatting.text, /בית/);
 async function capture(name) {
   const shot = await call('Page.captureScreenshot', { format: 'png' });
   await writeFile(`test/browser/${name}.png`, Buffer.from(shot.data, 'base64'));
@@ -197,7 +192,7 @@ async function selectPreview() {
   const rects = await evaluate(`(() => {
     const box = document.querySelector('#book-list .diff'); box.scrollIntoView({ block: 'center' });
     const text = document.createTreeWalker(box.querySelector('.book-b'), NodeFilter.SHOW_TEXT).nextNode();
-    const range = document.createRange(); range.setStart(text, 0); range.setEnd(text, 4);
+    const range = document.createRange(); range.setStart(text, 0); range.setEnd(text, text.length);
     const r = range.getBoundingClientRect(); return { right: r.right - 1, left: r.left + 1, y: r.y + r.height / 2 };
   })()`);
   await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: rects.right, y: rects.y, button: 'left', buttons: 1, clickCount: 1 });
@@ -206,7 +201,8 @@ async function selectPreview() {
   assert.ok((await evaluate('getSelection().toString()')).length > 0, 'formatted preview supports mouse text selection');
   await evaluate('getSelection().removeAllRanges()');
 }
-await waitFor("!document.getElementById('refresh').disabled", 'initial operation completed before capture');
+const idle = "!document.getElementById('report-logs').disabled";
+await waitFor(idle, 'initial operation completed before capture');
 await selectPreview();
 await evaluate("document.getElementById('panel').scrollTop = 0");
 await capture('plugin-home-light');
@@ -214,14 +210,16 @@ await theme('dark'); await selectPreview();
 await evaluate("document.getElementById('panel').scrollTop = 0");
 await capture('plugin-home-dark'); await theme('light');
 
-// Continuous scroll with a bounded end.
+// Continuous scroll with a bounded end, in a short window.
+await call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 300, deviceScaleFactor: 1, mobile: false });
 const scroll = await evaluate(`(() => { const main = document.getElementById('panel'); const max = main.scrollHeight - main.clientHeight;
-  main.scrollTop = 400; const middle = main.scrollTop; main.scrollTop = 1e9; return { max, middle, end: main.scrollTop }; })()`);
-assert.ok(scroll.max > 400, 'content scrolls'); assert.equal(scroll.middle, 400); assert.equal(scroll.end, scroll.max, 'stops at the end');
-await evaluate("document.getElementById('panel').scrollTop = 400");
-await click('#nav-settings'); await click('#nav-work');
-assert.equal(await evaluate("document.getElementById('panel').scrollTop"), 400, 'work scroll position survives screen navigation');
+  main.scrollTop = 100; const middle = main.scrollTop; main.scrollTop = 1e9; return { max, middle, end: main.scrollTop }; })()`);
+assert.ok(scroll.max > 100, 'content scrolls'); assert.equal(scroll.middle, 100); assert.equal(scroll.end, scroll.max, 'stops at the end');
+await evaluate("document.getElementById('panel').scrollTop = 100");
+await click('#nav-report'); await click('#report-back');
+assert.equal(await evaluate("document.getElementById('panel').scrollTop"), 100, 'list scroll position survives screen navigation');
 await evaluate("document.getElementById('panel').scrollTop = 0");
+await call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
 
 // Keyboard focus survives a re-render (data-focus-key).
 await waitFor("!document.querySelector('[data-focus-key^=\"send:\"]').disabled", 'buttons enabled');
@@ -234,56 +232,41 @@ await evaluate("mockHandlers['reader.correctionSessionChanged']({ sessionId: [..
 await new Promise(done => setTimeout(done, 400));
 assert.equal(await evaluate('document.activeElement.dataset.focusKey'), next, 'focus kept after re-render');
 
+// Going to the book opens it for reading at the first pending paragraph.
+await click('[data-focus-key^="go:"]');
+await waitFor("window.opened?.length === 1", 'book opened');
+assert.deepEqual(await evaluate('opened[0]'), { bookId: 'ספר הבדיקה', id: 1, index: 10, reader: 'native', navigateToPositionIfReused: true });
+await waitFor(idle, 'navigation completed');
+
 // Restore a displaced conflict whose source still matches; the changed one stays.
 await click('[data-focus-key^="restore:"]');
 await waitFor("document.querySelectorAll('#book-list .conflict').length === 1", 'restored conflict removed');
-assert.equal(await evaluate("[...host.sessions.values()][0].changes.some(c => c.sectionIndex === 2)"), true);
+assert.equal(await evaluate("[...host.sessions.values()][0].changes.some(c => c.sectionIndex === 1)"), true);
+await waitFor(idle, 'restore completed');
 
-// Send everything with the mouse; history shows the delivery honestly.
+// Send with the mouse: no confirmation, one honest summary.
 await click('[data-focus-key^="send:id"]');
 await waitFor("/נשלחו דרך אוצריא/.test(document.getElementById('status').textContent)", 'send summary');
-// The history screen is built when it is opened, not while it is hidden.
-await click('#nav-history');
-await waitFor("/השליחה דרך אוצריא הושלמה — סטטוס הטיפול באתר אינו ידוע/.test(document.getElementById('history-list').textContent)", 'history updated');
-const sent = await evaluate("({ count: host.submissions.size, structured: [...host.submissions.values()].every(s => s.params.requireTextCorrection === true), history: document.getElementById('history-list').textContent })");
+await waitFor(idle, 'send completed');
+const sent = await evaluate("({ count: host.submissions.size, structured: [...host.submissions.values()].every(s => s.params.requireTextCorrection === true), confirms: rpc.filter(r => r.method === 'ui.showConfirm').length })");
 assert.equal(sent.structured, true);
 assert.ok(sent.count >= 12);
-assert.match(sent.history, /השליחה דרך אוצריא הושלמה — סטטוס הטיפול באתר אינו ידוע/);
-assert.doesNotMatch(sent.history, /התקבל באתר|אושר באתר/);
+assert.equal(sent.confirms, 0, 'sending asks nothing');
+assert.equal(await evaluate("!!document.querySelector('[data-focus-key^=\"send:\"]')"), false, 'nothing left to send');
 assert.equal(await evaluate("JSON.stringify([...storage.data].filter(([k]) => legacyKeys.includes(k))) === legacyBefore"), true, '0.2.2 keys still untouched');
-assert.equal(await evaluate("[...host.submissions.values()].some(s => s.params.reportId === 'legacy-sent-1')"), false, 'sent 0.2.2 report not resubmitted');
-await click('#nav-work');
 
-// The delivery wording in both modes, switching back and forth.
-const wording = /השליחה דרך אוצריא הושלמה — סטטוס הטיפול באתר אינו ידוע/, legacyWording = /נשלח בגרסה הקודמת — סטטוס הטיפול באתר אינו ידוע/;
 const modes = {};
-await click('#nav-history');
-assert.equal(await evaluate("!document.getElementById('screen-history').hidden && document.querySelector('#history-list .card').getBoundingClientRect().height > 0"), true, 'history screen opens with mouse');
-await evaluate("document.getElementById('nav-history').focus()");
-await key('ArrowLeft');
-assert.equal(await evaluate("document.getElementById('screen-history').hidden && !document.getElementById('screen-settings').hidden && document.activeElement.id === 'nav-settings'"), true, 'RTL arrow switches to settings with focus');
-await key('ArrowRight');
-assert.equal(await evaluate("!document.getElementById('screen-history').hidden && document.activeElement.id === 'nav-history'"), true, 'RTL arrow returns to history');
 for (const mode of ['dark', 'light', 'dark', 'light']) {
   await theme(mode);
-  const view = await evaluate("({ history: document.getElementById('history-list').textContent, legacy: document.getElementById('legacy-list').textContent })");
-  assert.match(view.history, wording); assert.match(view.legacy, legacyWording);
-  const hint = Math.min(...await contrasts('#history-list .hint, #legacy-list .hint')), header = Math.min(...await contrasts('.panel-header h1'));
-  modes[mode] = { hint, header };
-  assert.ok(hint >= 4.5 && header >= 4.5, `${mode} contrast ${JSON.stringify(modes[mode])}`);
-  await click('#nav-settings');
-  await click('#marks-toggle');
-  await waitFor("!document.getElementById('marks-toggle').disabled", 'setting saved');
-  await click('#marks-toggle');
-  await waitFor("!document.getElementById('marks-toggle').disabled", 'setting restored');
-  await capture(`plugin-settings-${mode}`);
-  await click('#nav-history');
+  const reason = Math.min(...await contrasts('#book-list .reason')), header = Math.min(...await contrasts('.panel-header h1'));
+  modes[mode] = { reason, header };
+  assert.ok(reason >= 4.5 && header >= 4.5, `${mode} contrast ${JSON.stringify(modes[mode])}`);
 }
 
 // The developer report uses the host's plugin-report API, never book feedback.
 await click('#nav-report');
 await waitFor("document.getElementById('report-email-area').hidden", 'saved email used without exposing it');
-assert.equal(await evaluate("!document.getElementById('screen-report').hidden && document.getElementById('screen-history').hidden"), true);
+assert.equal(await evaluate("!document.getElementById('screen-report').hidden && document.getElementById('screen-work').hidden"), true);
 await waitFor("!document.getElementById('report-details').disabled && document.activeElement.id === 'report-details'", 'report field ready and focused');
 await call('Input.insertText', { text: 'תקלה בתוסף: בדיקת הממשק בלבד' });
 await waitFor("!document.getElementById('report-send').disabled", 'report text entered');
@@ -298,7 +281,6 @@ await waitFor("!document.getElementById('screen-logs').hidden && !document.getEl
 assert.equal(await evaluate("document.getElementById('log-content').readOnly"), true, 'log files cannot be edited accidentally');
 assert.equal(await evaluate("document.getElementById('log-file').options.length > 1"), true, 'private log files listed');
 assert.equal(await evaluate("document.getElementById('log-content').value.includes('rpc.ok')"), true, 'detailed RPC log visible');
-assert.equal(await evaluate("document.getElementById('report-details').value"), 'תקלה בתוסף: בדיקת הממשק בלבד');
 await click('#log-content');
 await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: 2 });
 await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: 2 });
@@ -317,7 +299,7 @@ assert.equal(await evaluate("document.getElementById('report-details').value"), 
 assert.equal(await evaluate("developerReports.length === 2 && developerReports.every(r => r.details.includes('תקלה בתוסף') && r.reportType === 'bug' && !('reporterEmail' in r))"), true);
 assert.equal(await evaluate('host.submissions.size'), sent.count, 'reporting the plugin never submits book corrections');
 await click('#report-back');
-assert.equal(await evaluate("!document.getElementById('screen-history').hidden"), true, 'returns to the originating screen');
+assert.equal(await evaluate("!document.getElementById('screen-work').hidden"), true, 'returns to the list');
 await evaluate("window.hasReporterEmail = false; window.reportMode = 'sent'");
 await theme('dark'); await click('#nav-report');
 await waitFor("!document.getElementById('report-email-area').hidden", 'optional email when none saved');
@@ -331,94 +313,55 @@ assert.equal(await evaluate("developerReports.at(-1).reporterEmail"), 'qa@exampl
 assert.equal(await evaluate('host.submissions.size'), sent.count);
 await click('#report-back'); await theme('light');
 
-// A history record saved by an earlier run: shown with the new wording after
-// boot and after a reload that keeps storage; the record is not rewritten and
-// history never submits anything.
+// Two closed books, each with two mergeable proposals: one button sends all.
 const seed = createStorage();
-await createCorrectionStore(createFakeOtzaria().instance(seed)).resolve('id:1', 'saved-history', 'sent', {
-  result: { reportId: 'bc-saved-history', nativeReportId: 'native-saved', reportKind: 'text_correction', correctionSupported: true, duplicate: false, status: 'sent' },
-  sectionIndex: 4, originalText: 'פסקה 5 בספר הבדיקה', proposedText: 'פסקה 5 בספר הבדיקה — מתוקן', title: 'ספר ההיסטוריה' });
-const [[savedKey, savedRecord]] = [...seed.data];
-// Independent proposals can be merged without opening a reader session.
 const offlineStore = createCorrectionStore(createFakeOtzaria().instance(seed));
-for (const [version, proposedText] of [[1, 'אלף ביתא גימל דלת'], [2, 'אלף בית גימל דלת!']]) {
-  await offlineStore.saveVersion({ bookUid: 'id:offline', bookId: 'ספר לאיחוד ללא קורא', libraryVersion: 'qa',
-    draftId: `offline-${version}`, version, conflicts: [], changes: [0, 1].map(sectionIndex => ({
-      sectionIndex, originalSourceText: 'אלף בית גימל דלת', originalText: 'אלף בית גימל דלת', proposedText })) });
+for (const [uid, title] of [['id:2', 'ספר שני'], ['id:3', 'ספר שלישי']]) {
+  for (const [version, proposedText] of [[1, 'אלף ביתא גימל דלת'], [2, 'אלף בית גימל דלת!']]) {
+    await offlineStore.saveVersion({ bookUid: uid, bookId: title, libraryVersion: '1',
+      draftId: `${uid}-${version}`, version, conflicts: [], changes: [0, 1].map(sectionIndex => ({
+        sectionIndex, originalSourceText: 'אלף בית גימל דלת', originalText: 'אלף בית גימל דלת', proposedText })) });
+  }
 }
 let seedScript = null;
-async function openWith(entries, reload) {
+async function openSeeded() {
   if (seedScript) await call('Page.removeScriptToEvaluateOnNewDocument', { identifier: seedScript });
   // Runs after the main fixture: storage holds exactly the given entries.
-  seedScript = (await call('Page.addScriptToEvaluateOnNewDocument', { source: `storage.data.clear(); host.drafts.clear(); for (const [k, v] of ${JSON.stringify(entries)}) storage.data.set(k, v);` })).identifier;
+  seedScript = (await call('Page.addScriptToEvaluateOnNewDocument', { source: `storage.data.clear(); host.drafts.clear(); for (const [k, v] of ${JSON.stringify([...seed.data])}) storage.data.set(k, v);` })).identifier;
   await evaluate('window.stale = true');
-  await (reload ? call('Page.reload') : call('Page.navigate', { url: `${pathToFileURL(resolve('plugin/index.html')).href}?history` }));
+  await call('Page.reload');
   await waitFor("!window.stale && typeof mockHandlers['plugin.boot'] === 'function'", 'reloaded');
   await evaluate("booted = true; mockHandlers['plugin.boot']({ theme })");
-  // The history screen is built when it is opened, not while it is hidden.
-  await click('#nav-history');
-  await waitFor("/bc-saved-history/.test(document.getElementById('history-list').textContent)", 'saved history rendered');
-  const view = await evaluate(`({ history: document.getElementById('history-list').textContent, record: JSON.stringify(storage.data.get(${JSON.stringify(savedKey)})),
-    submitted: rpc.some(entry => entry.method === 'feedback.submitBookCorrection') || host.submissions.size > 0, read: rpc.some(entry => entry.method === 'storage.list'), storage: [...storage.data] })`);
-  assert.equal(view.read, true, 'RPC log records this page');
-  assert.match(view.history, wording);
-  assert.doesNotMatch(view.history, /התקבל באתר|אושר באתר/);
-  assert.equal(view.record, JSON.stringify(savedRecord), 'stored record not rewritten');
-  assert.equal(view.submitted, false, 'history never submits');
-  await click('#nav-work');
-  return view.storage;
+  await waitFor(`document.querySelectorAll('#book-list .card').length === 2 && ${idle}`, 'two books listed');
 }
-const kept = await openWith([...seed.data], false);
-await openWith(kept, true);
-await waitFor("!document.getElementById('refresh').disabled", 'home idle');
-await evaluate("window.homeCard = document.querySelector('#book-list .card'); window.historyCard = document.querySelector('#history-list .card')");
-await click('#refresh');
-assert.equal(await evaluate("window.homeCard === document.querySelector('#book-list .card') && window.historyCard === document.querySelector('#history-list .card')"), true, 'busy state preserves unchanged home and history DOM');
-await waitFor("!document.getElementById('refresh').disabled", 'home refresh released');
-await waitFor("document.querySelector('[data-focus-key^=\"merge:\"]') && !document.querySelector('[data-focus-key^=\"merge:\"]').disabled", 'offline merge enabled');
-await theme('light');
-await click('[data-focus-key^="merge:"]');
-await waitFor("/ההצעות אוחדו ונשמרו בתוסף/.test(document.getElementById('status').textContent) && !document.getElementById('refresh').disabled", 'offline merge saved');
-assert.equal(await evaluate("host.sessions.size"), 0, 'offline merge opens no reader session');
-assert.equal(await evaluate("host.submissions.size"), 0, 'offline merge sends nothing');
-await theme('dark');
-await evaluate("document.querySelector('[data-focus-key^=\"merge:\"]').focus()");
-assert.equal(await evaluate("document.activeElement.dataset.focusKey.startsWith('merge:')"), true, 'offline merge keyboard focus');
+await openSeeded();
+assert.equal(await evaluate("document.getElementById('send-all').hidden"), false, 'send-all for two books');
+await theme('light'); await capture('plugin-two-books-light');
+await theme('dark'); await capture('plugin-two-books-dark');
+await evaluate("document.querySelector('[data-focus-key=\"send-all\"]').focus()");
+assert.equal(await evaluate("document.activeElement.textContent"), 'שלח את כל הספרים', 'send-all takes keyboard focus');
 await key('Enter');
-await waitFor("!document.querySelector('[data-focus-key^=\"merge:\"]') && !document.getElementById('refresh').disabled", 'second offline merge from keyboard');
-assert.equal(await evaluate("[...storage.data.keys()].filter(k => k.startsWith('nc:merged:')).length"), 2);
-assert.equal(await evaluate("[...storage.data.values()].filter(v => v?.replacedKeys).every(v => v.changes[0].proposedText === 'אלף ביתא גימל דלת!')"), true, 'combined wording stored');
-assert.equal(await evaluate("document.getElementById('book-list').textContent.includes('ביתא') && document.getElementById('book-list').textContent.includes('!')"), true, 'both edits displayed in diff');
-await capture('plugin-offline-merge-dark');
-await waitFor("document.querySelector('[data-focus-key^=\"begin:\"]') && !document.querySelector('[data-focus-key^=\"begin:\"]').disabled", 'reader edit available');
-await click('[data-focus-key^="begin:"]');
-await waitFor("document.querySelector('[data-focus-key^=\"replace:\"]') && !document.querySelector('[data-focus-key^=\"replace:\"]').disabled", 'active-session replacement button');
-await evaluate("host.edit([...host.sessions.values()].find(s => !s.ended).sessionId, 0, 'פסקה 1 בספר הבדיקה — תיקון קודם'); mockHandlers['reader.correctionSessionChanged']({ sessionId: [...host.sessions.values()].find(s => !s.ended).sessionId })");
-await click('[data-focus-key^="replace:"]');
-await waitFor("document.activeElement.id === 'replace-query' && !document.getElementById('replace-query').disabled", 'replacement input focused');
-await call('Input.insertText', { text: 'בספר הבדיקה' });
-await click('#replace-with'); await call('Input.insertText', { text: 'בספר המתוקן' });
-await click('#replace-preview');
-await waitFor("/39 התאמות/.test(document.getElementById('replace-summary').textContent) && !document.getElementById('replace-apply').disabled", 'replacement preview despite unloaded reader maps');
-assert.equal(await evaluate("rpc.filter(r => r.method === 'reader.getSectionTextMap').length"), 0);
-const replacementReads = await evaluate("rpc.filter(r => r.method === 'library.getBookContent').length");
-await theme('light'); await capture('plugin-replace-light'); await theme('dark'); await capture('plugin-replace-dark');
-await click('#replace-preview');
-await waitFor("!document.getElementById('replace-apply').disabled", 'second preview ready');
-assert.equal(await evaluate("rpc.filter(r => r.method === 'library.getBookContent').length"), replacementReads, 'repeated preview reuses source');
-await click('#replace-apply');
-await waitFor("/39 החלפות הוחלו/.test(document.getElementById('status').textContent) && !document.getElementById('replace-query').disabled", 'bulk replacement applied');
-assert.equal(await evaluate("[...host.sessions.values()].find(s => !s.ended).changes.length"), 39);
-assert.equal(await evaluate("[...host.sessions.values()].find(s => !s.ended).changes.find(c => c.sectionIndex === 0).proposedText.endsWith('תיקון קודם')"), true, 'existing wording retained');
-assert.equal(await evaluate('host.submissions.size'), 0, 'replacement sends no reports');
-await click('#replace-back');
+await waitFor("/4 נשלחו דרך אוצריא/.test(document.getElementById('status').textContent)", 'both books sent from the keyboard');
+await waitFor(`/אין תיקונים שממתינים/.test(document.getElementById('book-list').textContent) && ${idle}`, 'list emptied');
+assert.equal(await evaluate("host.sessions.size"), 0, 'merging and sending open no reader session');
+assert.equal(await evaluate("[...host.submissions.values()].every(s => s.params.snapshots[0].text === 'אלף בית גימל דלת')"), true);
+assert.equal(await evaluate("rpc.filter(r => r.method === 'ui.showConfirm').length"), 0);
+await theme('light');
+
+// Deleting a book asks first and sends nothing.
+await openSeeded();
+await click('[data-focus-key="delete:id:2"]');
+await waitFor(`document.querySelectorAll('#book-list .card').length === 1 && ${idle}`, 'book deleted');
+assert.equal(await evaluate("rpc.filter(r => r.method === 'ui.showConfirm').length"), 1);
+assert.equal(await evaluate("host.submissions.size"), 0);
+assert.equal(await evaluate("document.getElementById('send-all').hidden"), true);
+
 // The host field itself is Flutter. This exercises its real event contract
 // through the browser SDK fixture; native registration/taps are tested in Dart.
-await waitFor("!document.getElementById('refresh').disabled", 'ready for native field actions');
 await evaluate("window.readerFieldActive = true; mockHandlers['search.fieldAction.invoked']({ actionId: 'replace-in-book', field: 'inBook', sessionId: 'field-first', text: 'פסקה 3', selectionStart: 6, selectionEnd: 6 })");
-await waitFor("/נשמר החיפוש המדויק/.test(document.getElementById('status').textContent) && !document.getElementById('refresh').disabled", 'first search-field click remembers exact query');
+await waitFor(`/נשמר החיפוש המדויק/.test(document.getElementById('status').textContent) && ${idle}`, 'first search-field click remembers exact query');
 await evaluate("mockHandlers['search.fieldAction.ended']({ sessionId: 'field-first', reason: 'edited' }); mockHandlers['search.fieldAction.invoked']({ actionId: 'replace-in-book', field: 'inBook', sessionId: 'field-second', text: 'פסקה שלישית', selectionStart: 12, selectionEnd: 12 })");
-await waitFor("/1 החלפות הוחלו בקורא/.test(document.getElementById('status').textContent) && !document.getElementById('refresh').disabled", 'second search-field click applies confirmed alternative');
+await waitFor(`/1 החלפות הוחלו בקורא/.test(document.getElementById('status').textContent) && ${idle}`, 'second search-field click applies confirmed alternative');
 assert.equal(await evaluate("[...host.sessions.values()].find(s => !s.ended).changes.find(c => c.sectionIndex === 2).proposedText.startsWith('פסקה שלישית')"), true);
 assert.equal(await evaluate('host.submissions.size'), 0, 'native field workflow sends no reports');
 await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
@@ -426,5 +369,5 @@ await evaluate("document.getElementById('panel').scrollTop = 0");
 assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true, 'no horizontal overflow on a narrow page');
 await capture('plugin-home-mobile');
 assert.equal(errors.length, 0, JSON.stringify(errors));
-console.log(JSON.stringify({ boot, scroll, focus: { focused, next }, sent: { count: sent.count, structured: sent.structured }, contrast: modes, savedHistory: 'shown after boot and reload, no submit', exceptions: errors.length }, null, 2));
+console.log(JSON.stringify({ boot, scroll, focus: { focused, next }, sent: { count: sent.count, structured: sent.structured }, contrast: modes, exceptions: errors.length }, null, 2));
 ws.close();

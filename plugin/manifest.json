@@ -81,43 +81,19 @@
         {
           "topic": "app.startup",
           "when": {
-            "all": [
-              {
-                "not": {
-                  "storage": {
-                    "key": "markPendingInReader",
-                    "equals": false
-                  }
-                }
-              },
-              {
-                "storage": {
-                  "key": "readerMarksPending",
-                  "equals": true
-                }
-              }
-            ]
+            "storage": {
+              "key": "readerMarksPending",
+              "equals": true
+            }
           }
         },
         {
           "topic": "reader.current_ref_changed",
           "when": {
-            "all": [
-              {
-                "not": {
-                  "storage": {
-                    "key": "markPendingInReader",
-                    "equals": false
-                  }
-                }
-              },
-              {
-                "storage": {
-                  "key": "readerMarksPending",
-                  "equals": true
-                }
-              }
-            ]
+            "storage": {
+              "key": "readerMarksPending",
+              "equals": true
+            }
           }
         }
       ],

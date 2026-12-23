@@ -5,7 +5,6 @@ import assert from 'node:assert/strict';
 import { createDiagnostics } from '../../plugin/diagnostics.js';
 import { createSendVisibility, SEND_VISIBILITY_KEY } from '../../plugin/send-visibility.js';
 import { createSessionController } from '../../plugin/correction-sessions.js';
-import { queuedReports, refreshQueuedStatuses } from '../../plugin/queued-status.js';
 import { plugin, waitFor, createFakeOtzaria, createStorage, createCorrectionStore } from './page-harness.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -113,19 +112,6 @@ test('P0-04: a background instance with 100 corrections and 10 history items bui
   await sleep(100);
   assert.equal(page.created, 0, `${page.created} DOM nodes created`);
   assert.equal(page.el('book-list').children.length, 0);
-  assert.equal(page.el('history-list').children.length, 0);
-});
-
-test('P0-04: a visible page builds the history only when it is opened, then shows the current state', async () => {
-  const host = createFakeOtzaria(), storage = createStorage();
-  await seedCorrections(storage);
-  const page = await plugin({ host, storage });
-  await waitFor(() => /90 תיקונים ממתינים/.test(page.el('book-list').allText), 'work screen rendered');
-  await sleep(50);
-  assert.equal(page.el('history-list').children.length, 0, 'hidden history not built');
-  page.el('nav-history').click();
-  await waitFor(() => page.el('history-list').children.length === 10, 'history rendered on open');
-  assert.equal(page.el('history-count').textContent, '10');
 });
 
 test('P0-05: 500 ended and saved sessions keep no snapshot text; late and duplicate events are safe', async () => {
@@ -160,22 +146,3 @@ test('P0-05: a session whose save failed keeps its snapshot for recovery', async
   assert.ok(item.error); assert.equal(item.snapshot.changes.length, 1);
 });
 
-test('P0-06: 25 queued reports are all checked within two rounds even if the first 20 stay unknown', async () => {
-  const records = Array.from({ length: 25 }, (_, i) => ({ status: 'queued', at: i, result: { reportId: `q${i}`, status: 'queued' } }));
-  const state = { books: new Map([['b', { bookUid: 'b', resolutions: new Map(records.map((record, i) => [`k${i}`, [record]])) }]]) };
-  const asked = [];
-  const call = async (method, args) => { asked.push(args.reportId); return { status: 'unknown' }; };
-  const backoff = new Map();
-  let clock = 0, cursor = 0;
-  for (let round = 0; round < 2; round++) {
-    const result = await refreshQueuedStatuses({ call, store: null, state, cursor, backoff, now: () => clock });
-    cursor = result.cursor; clock += 30000;
-  }
-  assert.equal(new Set(asked).size, 25, 'every report asked about');
-  assert.ok(asked.length <= 40);
-  assert.equal(queuedReports(state).length, 25, 'unknown is not success');
-  // Unconfirmed reports back off: asking again immediately skips them.
-  const before = asked.length;
-  await refreshQueuedStatuses({ call, store: null, state, cursor, backoff, now: () => 0 });
-  assert.equal(asked.length, before);
-});

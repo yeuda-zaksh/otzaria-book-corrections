@@ -14,7 +14,7 @@ async function openReport({ hasEmail = true, response = 'sent', failure = false 
   } });
   await waitFor(() => page.rpcCalls.some(({ method }) => method === 'reader.getCurrentState'), 'initialization reached tabs');
   page.el('nav-report').click();
-  await waitFor(() => page.rpcCalls.some(({ method }) => method === 'feedback.hasReporterEmail') && !page.el('refresh').disabled, 'report email availability checked');
+  await waitFor(() => page.rpcCalls.some(({ method }) => method === 'feedback.hasReporterEmail') && !page.el('report-logs').disabled, 'report email availability checked');
   return { page, host, reports };
 }
 const fill = page => {
@@ -54,7 +54,7 @@ test('QA: cancelling the host confirmation retains developer report wording', as
   assert.equal(page.el('report-details').value, 'תיאור תקלה למפתח בלבד');
   assert.equal(host.submissions.size, 0);
   assert.match(page.el('status').textContent, /בוטלה/);
-  page.el('nav-work').click();
+  page.el('report-back').click();
   assert.equal(page.el('status').textContent, '', 'another screen does not retain the cancelled report status');
 });
 
@@ -116,7 +116,7 @@ test('QA: report fields stay locked while the host confirmation or delivery is p
 test('QA: navigating away from developer reporting preserves its draft without sending', async () => {
   const { page, reports } = await openReport();
   fill(page);
-  page.el('nav-work').click();
+  page.el('report-back').click();
   await waitFor(() => page.el('screen-report').hidden, 'report screen hidden');
   page.el('nav-report').click();
   await waitFor(() => !page.el('screen-report').hidden, 'report screen reopened');

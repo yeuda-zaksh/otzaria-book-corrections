@@ -4,11 +4,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createCorrectionStore } from '../../plugin/correction-store.js';
 import { createCorrectionStore as createReferenceStore } from '../reference/correction-store-0.3.3.js';
-import { createDraftStorage } from '../../plugin/draft-storage.js';
-import * as legacyDrafts from '../../plugin/legacy-drafts.js';
-const { readLegacyDrafts } = legacyDrafts;
-// A namespace read, so this file still loads (and fails per test) on 0.3.3.
-const legacyReads = { get full() { return legacyDrafts.legacyReads?.full ?? 0; } };
 import { createStorage } from '../fake-otzaria.mjs';
 
 function counted(storage) {
@@ -157,35 +152,3 @@ test('P1-08/09: the current store equals the 0.3.3 store on 300 varied scenarios
   assert.ok(pending > 300 && conflicts > 20 && history > 100, JSON.stringify({ pending, conflicts, history }));
 });
 
-function legacyBook(lines) {
-  let start = 0;
-  const sections = lines.map((text, index) => { const section = { index, start, end: start + text.length, text }; start += text.length + 1; return section; });
-  return { identity: { bookId: 'ספר גדול', bookUid: 'id:9' }, details: { title: 'ספר גדול', source: 'library', type: 'text', id: 9 }, originalText: lines.join('\n'), sections };
-}
-
-test('P1-10: an unchanged large 0.2.2 draft is not read or diffed again; a real change is', async () => {
-  const storage = createStorage();
-  const lines = Array.from({ length: 34000 },(_, i) => `פסקה מספר ${i} בספר הגדול לבדיקת עומס של טיוטה ישנה עם טקסט ארוך למדי כדי להגיע לגודל רב`);
-  const book = legacyBook(lines);
-  let id = 0;
-  const legacy = createDraftStorage(storage.call, () => `x-${++id}`, { indexKey: 'book-session' });
-  const session = { id: 'a', book, editedText: book.originalText.replace('פסקה מספר 7 ', 'פסקה מספר שבע '), queue: null, completed: false };
-  await legacy.write({ schemaVersion: 2, activeId: 'a', libraryTabs: [], sessions: [session] });
-  assert.ok(book.originalText.length > 3000000, `${book.originalText.length} chars`);
-  const f = counted(storage);
-  const before = legacyReads.full;
-  const first = await readLegacyDrafts(f.call);
-  assert.equal(first.drafts[0].mapped.length, 1);
-  assert.equal('book' in first.drafts[0], false, 'the summary holds no book text');
-  assert.equal(legacyReads.full - before, 1);
-  for (let i = 0; i < 100; i++) await readLegacyDrafts(f.call);
-  assert.equal(legacyReads.full - before, 1, 'no full read or diff while unchanged');
-  // A caller changing a summary does not change the next read.
-  first.drafts[0].mapped.length = 0;
-  assert.equal((await readLegacyDrafts(f.call)).drafts[0].mapped.length, 1);
-  // An older version in another window changes the draft: the change is seen.
-  await legacy.write({ schemaVersion: 2, activeId: 'a', libraryTabs: [], sessions: [{ ...session, editedText: session.editedText.replace('פסקה מספר 9 ', 'פסקה מספר תשע ') }] });
-  const changed = await readLegacyDrafts(f.call);
-  assert.equal(changed.drafts[0].mapped.length, 2);
-  assert.equal(legacyReads.full - before, 2);
-});

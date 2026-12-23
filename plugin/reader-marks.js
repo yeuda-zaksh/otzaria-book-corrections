@@ -3,7 +3,6 @@ import { diffHunks } from './text-diff.js';
 // original words they replace. The host keeps highlights only while an
 // instance of the plugin lives, so each instance draws them again after boot;
 // equal ids from two instances are painted once.
-export const MARK_SETTING_KEY = 'markPendingInReader';
 // Read by the manifest's activationEvents: the background engine wakes to
 // draw marks only while there is something to mark.
 export const MARK_WAKE_KEY = 'readerMarksPending';
@@ -18,10 +17,6 @@ function revisionOf(targets, enabled) {
   let hash = 0x811c9dc5;
   for (const char of targets.map(target => `${target.id}=${signatureOf(target)}`).join(';')) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619) >>> 0;
   return `${targets.length}-${hash.toString(16)}`;
-}
-
-export async function marksEnabled(call) {
-  return (await call('storage.get', { key: MARK_SETTING_KEY }).catch(() => null)) !== false;
 }
 
 // The words a hunk touches in the original. An insertion or a whitespace-only

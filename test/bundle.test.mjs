@@ -108,7 +108,7 @@ test('an end event before boot is saved, then acknowledged; a failed save is not
     storage.failSet = failSet;
     page.listeners.get('reader.correctionSessionEnded')(event);
     await page.boot();
-    if (!failSet) await waitFor(() => /אלף!/.test(page.el('book-list').allText), 'saved proposal rendered');
+    if (!failSet) await waitFor(() => /1 תיקונים ממתינים/.test(page.el('book-list').allText), 'saved proposal rendered');
     else await waitFor(() => /נכשלה/.test(page.el('status').textContent), 'save failure shown');
     // End event and boot discovery may both acknowledge; the second is idempotent.
     if (failSet) assert.equal(host.acks.length, 0); else assert.ok(host.acks.length >= 1);
@@ -116,7 +116,7 @@ test('an end event before boot is saved, then acknowledged; a failed save is not
   }
 });
 
-test('sending from the page uses requireTextCorrection and shows queued honestly', async () => {
+test('sending from the page uses requireTextCorrection and reports a queued send honestly', async () => {
   const host = createFakeOtzaria(), page = await plugin({ host });
   await page.boot();
   await page.emit('contextMenu.itemClicked', { itemId: 'correct-book', selection: { tabId: host.openTab('id:1') } });
@@ -124,20 +124,16 @@ test('sending from the page uses requireTextCorrection and shows queued honestly
   const [session] = host.sessions.values();
   await page.emit('reader.correctionSessionChanged', host.edit(session.sessionId, 1, 'בית גימל!'));
   host.submitMode = 'queued';
-  await waitFor(() => [...page.el('live-list').walk()].some(item => item.textContent === 'שמירה ושליחה' && !item.disabled), 'send action enabled');
-  const send = [...page.el('live-list').walk()].find(item => item.textContent === 'שמירה ושליחה');
-  send.click();
+  assert.match(page.el('book-list').allText, /אין תיקונים/);
+  // Opening the plugin page takes over the draft of the book still being edited.
+  await page.emit('plugin.resumed', {});
+  const send = () => [...page.el('book-list').walk()].find(item => item.textContent === 'שלח' && !item.disabled);
+  await waitFor(send, 'send action enabled');
+  send().click();
   await waitFor(() => /טרם נשלחו לאתר/.test(page.el('status').textContent), 'queued status');
   const [submission] = host.submissions.values();
   assert.equal(submission.params.requireTextCorrection, true);
   assert.match(page.el('status').textContent, /בתור של אוצריא וטרם נשלחו לאתר/);
-  // The history screen is built when it is opened, not while it is hidden.
-  page.el('nav-history').click();
-  await waitFor(() => /טרם נשלח לאתר/.test(page.el('history-list').allText), 'queued history');
-  // Otzaria's own queue sends it later; the label follows when the page is resumed.
-  host.deliverQueue();
-  await page.emit('plugin.resumed', {});
-  await waitFor(() => !/טרם נשלח לאתר/.test(page.el('history-list').allText) && /נשלח מהתור של אוצריא/.test(page.el('history-list').allText), 'history updated after the queue sent it');
 });
 
 test('regression: a context-menu click without selection.tabId resolves the tab of its book', async () => {

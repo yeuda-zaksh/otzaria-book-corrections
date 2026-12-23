@@ -45,8 +45,8 @@ test('P2-18: dismissing the last proposal compacts the book without a send', asy
   const session = await editInReader(page, host, [[2, 'דלת!']]);
   page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
   await waitFor(() => [...storage.data.keys()].some(key => key.startsWith('nc:e:')), 'version saved');
-  await waitFor(() => find(page, 'book-list', 'מחק הצעה') && !find(page, 'book-list', 'מחק הצעה').disabled, 'dismiss enabled');
-  find(page, 'book-list', 'מחק הצעה').click();
+  await waitFor(() => find(page, 'book-list', 'מחק') && !find(page, 'book-list', 'מחק').disabled, 'dismiss enabled');
+  find(page, 'book-list', 'מחק').click();
   await waitFor(() => ![...storage.data.keys()].some(key => key.startsWith('nc:e:')), 'compacted after dismissal');
   assert.ok([...storage.data.keys()].some(key => key.startsWith('nc:floor:')), 'a floor guards against late copies');
   assert.ok([...storage.data.keys()].some(key => key.startsWith('nc:r:')), 'the decision record is kept');

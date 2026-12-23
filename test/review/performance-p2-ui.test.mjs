@@ -38,24 +38,6 @@ test('P2-14: a new tab and a change in another book keep the cards of the first 
   assert.equal(page.el('book-list').children[0], alpha, 'Alpha card reused after a change in Beta');
 });
 
-test('P2-15: a long history builds one page of cards, the next pages on scroll, and diffs in slices', async () => {
-  const host = createFakeOtzaria({ books }), storage = createStorage();
-  await seed(storage, 'id:1', 200, 200);
-  const page = await plugin({ host, storage });
-  await waitFor(() => page.rpcCalls.some(c => c.method === 'reader.listCorrectionDrafts'), 'booted');
-  const panel = page.el('panel');
-  Object.assign(panel, { scrollTop: 0, clientHeight: 800, scrollHeight: 20000 });
-  page.el('nav-history').click();
-  await waitFor(() => page.el('history-list').children.length > 0, 'history shown');
-  assert.equal(page.el('history-count').textContent, '200');
-  assert.equal(page.el('history-list').children.length, 40, 'one page of cards');
-  // Diffs arrive after the cards, in slices.
-  await waitFor(() => [...page.el('history-list').children].every(card => card.children[1].children.length > 0), 'diffs filled');
-  panel.scrollTop = 20000 - 800;
-  for (const handler of panel.handlers.scroll ?? []) handler({});
-  assert.equal(page.el('history-list').children.length, 80, 'next page on scroll');
-});
-
 test('P2-16: stalled reads and a slow log write do not keep a draft save from starting', async () => {
   const starts = [], release = [];
   const call = createRpcCall({ call(method, args) {

@@ -30,13 +30,14 @@ assert.ok(manifest.contributes.startup.contextMenuItems.some(item => item.contex
   'the reader menu without a selection carries the exact tabId');
 // Pending proposals are marked in the reader; the host keeps highlights only
 // while an instance lives, so a background engine redraws them, and it wakes
-// only while the setting is on and something is pending.
+// only while something is pending.
 assert.ok(manifest.permissions.includes('reader.highlight'), 'reader marks need reader.highlight');
 const activation = manifest.contributes.startup.activationEvents ?? [];
 for (const topic of ['app.startup', 'reader.current_ref_changed']) {
   const event = activation.find(entry => entry.topic === topic);
   assert.ok(event?.when, `${topic} wakes the engine only under a condition`);
-  assert.ok(JSON.stringify(event.when).includes('"markPendingInReader"') && JSON.stringify(event.when).includes('"readerMarksPending"'), `${topic} respects the marks setting`);
+  assert.ok(JSON.stringify(event.when).includes('"readerMarksPending"'), `${topic} wakes only for pending marks`);
+  assert.ok(!JSON.stringify(event.when).includes('"markPendingInReader"'), 'marking cannot be turned off');
 }
 assert.ok(manifest.permissions.includes('events.subscribe:reader.current_ref_changed'), 'reading wakes the engine to redraw marks');
 assert.ok(!manifest.contributes.startup.keepAlive || manifest.permissions.includes('app.background_keep_alive'), 'keepAlive is declared with its permission');
@@ -46,7 +47,7 @@ const backgroundPage = await readFile('plugin/background.html', 'utf8');
 assert.ok(backgroundPage.includes('<script src="background.bundle.js"></script>'), 'the background page runs the background bundle');
 const backgroundBundle = await readFile('plugin/background.bundle.js', 'utf8');
 assert.equal(await buildBackground(), backgroundBundle, 'Run npm run build and commit the generated background bundle');
-for (const name of ['function bookFormatRuns', 'function legacyParagraphChanges', 'function createDraftStorage', 'function diffBook']) {
+for (const name of ['function bookFormatRuns']) {
   assert.ok(!backgroundBundle.includes(name), `the background bundle leaves out ${name}`);
 }
 assert.ok(!/<link|<svg|<style|<button|<main/i.test(backgroundPage), 'the background page has no UI');

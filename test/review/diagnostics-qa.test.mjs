@@ -131,9 +131,9 @@ test('QA diagnostics page: log viewer and developer report include sanitized log
     'feedback.report': args => { reports.push(structuredClone(args)); return 'cancelled'; },
     'fs.writeFile': () => true, 'fs.listDir': () => ({ entries: [] })
   } });
-  await waitFor(() => page.rpcCalls.some(c => c.method === 'reader.getCurrentState') && !page.el('refresh').disabled, 'initialized');
+  await waitFor(() => page.rpcCalls.some(c => c.method === 'reader.getCurrentState') && !page.el('report-logs').disabled, 'initialized');
   page.el('nav-report').click();
-  await waitFor(() => page.rpcCalls.some(c => c.method === 'feedback.hasReporterEmail') && !page.el('refresh').disabled, 'report');
+  await waitFor(() => page.rpcCalls.some(c => c.method === 'feedback.hasReporterEmail') && !page.el('report-logs').disabled, 'report');
   page.el('report-details').value = secrets;
   page.el('report-logs').click();
   await waitFor(() => !page.el('screen-logs').hidden && page.el('log-content').value, 'logs visible');
@@ -156,14 +156,14 @@ test('QA diagnostics page: a stuck log mirror never blocks the next user operati
     },
     'fs.listDir': () => ({ entries: [] })
   } });
-  await waitFor(() => page.rpcCalls.some(c => c.method === 'reader.getCurrentState') && !page.el('refresh').disabled, 'initial startup finished');
+  await waitFor(() => page.rpcCalls.some(c => c.method === 'reader.getCurrentState') && !page.el('report-logs').disabled, 'initial startup finished');
   const states = () => page.rpcCalls.filter(c => c.method === 'reader.getCurrentState').length;
   try {
     blockWrites = true;
-    page.el('refresh').click();
-    await waitFor(() => blocked && !page.el('refresh').disabled, 'first refresh reached blocked mirror');
+    page.emit('plugin.resumed', {});
+    await waitFor(() => blocked && !page.el('report-logs').disabled, 'first refresh reached blocked mirror');
     const before = states();
-    page.el('refresh').click();
+    page.emit('plugin.resumed', {});
     await waitFor(() => states() > before, 'second refresh runs while mirror is unresolved');
     assert(blocked);
   } finally { blockWrites = false; release(true); }

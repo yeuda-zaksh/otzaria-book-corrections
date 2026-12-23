@@ -101,9 +101,9 @@ test('page: controls stay disabled until initialization finishes, so an early cl
   const page = await plugin({ host, storage, overrides: { 'reader.getCurrentState': async () => { asked = true; await held; return { currentTabId: null, openTabs: [] }; } } });
   await waitFor(() => asked, 'initialization reads the open tabs');
   await sleep(20);
-  assert.equal(page.el('refresh').disabled, true, 'refresh is disabled while the page is still loading');
+  assert.equal(page.el('report-logs').disabled, true, 'actions are disabled while the page is still loading');
   release();
-  await waitFor(() => !page.el('refresh').disabled, 'refresh enabled after initialization');
+  await waitFor(() => !page.el('report-logs').disabled, 'actions enabled after initialization');
 });
 
 test('page: an ID conflict asks for consent; refusal and reload keep asking; consent sends a new ID', async () => {
@@ -112,19 +112,19 @@ test('page: an ID conflict asks for consent; refusal and reload keep asking; con
   const page = await plugin({ host, storage, confirm: () => answer });
   const session = await editInReader(page, host, [[0, 'אלף מתוקן']]);
   page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
-  await waitFor(() => /שלח הכל/.test(page.el('book-list').allText), 'pending');
+  await waitFor(() => /1 תיקונים ממתינים/.test(page.el('book-list').allText), 'pending');
   const [item] = (await createCorrectionStore(host.instance(storage)).load()).books.get('id:1').pending;
   host.submissions.set(`bc-${item.key}`, { content: 'other', params: {}, count: 1 });
-  await clickWhenReady(page, 'book-list', 'שלח הכל');
+  await clickWhenReady(page, 'book-list', 'שלח');
   await waitFor(() => /כבר שייך לתוכן אחר/.test(page.el('book-list').allText), 'conflict shown after refusal');
   assert.deepEqual(host.confirms, ['מזהה הדיווח כבר בשימוש']);
   const reloaded = await plugin({ host, storage, confirm: () => answer });
   await waitFor(() => /כבר שייך לתוכן אחר/.test(reloaded.el('book-list').allText), 'still awaiting consent after reload');
-  await clickWhenReady(reloaded, 'book-list', 'שלח הכל');
+  await clickWhenReady(reloaded, 'book-list', 'שלח');
   await waitFor(() => host.confirms.length === 2, 'asked again after reload');
   assert.equal(host.submissions.has(`bc-${item.key}-1`), false, 'no new ID without consent');
   answer = true;
-  await clickWhenReady(reloaded, 'book-list', 'שלח הכל');
+  await clickWhenReady(reloaded, 'book-list', 'שלח');
   await waitFor(() => host.submissions.has(`bc-${item.key}-1`), 'new ID sent after consent');
 });
 
@@ -132,19 +132,17 @@ test('page: a proposal whose session end was never seen asks before sending', as
   const host = createFakeOtzaria(), storage = createStorage();
   const page = await plugin({ host, storage, confirm: false });
   const session = await editInReader(page, host, [[0, 'אולי בוטל']]);
-  host.submitFails = 'report_failed';
-  await clickWhenReady(page, 'live-list', 'שמירה ושליחה'); // takes over, then sending fails
-  await waitFor(() => host.acks.length >= 1 && /שמירה ושליחה/.test(page.el('live-list').allText) && !find(page, 'live-list', 'שמירה ושליחה').disabled, 'taken over');
-  host.submitFails = null;
+  page.emit('plugin.resumed', {});
+  await waitFor(() => host.acks.length >= 1 && /1 תיקונים ממתינים/.test(page.el('book-list').allText), 'taken over');
   host.edit(session.sessionId, 0, 'אלף'); // reset in the reader, then the page closes
   host.endByUser(session.sessionId, 'app_exit'); // end event lost, empty draft not listed
   const reloaded = await plugin({ host, storage, confirm: false });
   await waitFor(() => /ייתכן שהתיקון בוטל בקורא/.test(reloaded.el('book-list').allText), 'flagged');
-  await clickWhenReady(reloaded, 'book-list', 'שלח הכל');
+  await clickWhenReady(reloaded, 'book-list', 'שלח');
   await waitFor(() => host.confirms?.includes('תיקון שמצבו בקורא אינו ידוע'), 'asked');
   await sleep(300);
   assert.equal(host.submissions.size, 0, 'declined: nothing sent');
-  assert.match(reloaded.el('book-list').allText, /אולי בוטל/, 'kept, not deleted');
+  assert.match(reloaded.el('book-list').allText, /1 תיקונים ממתינים/, 'kept, not deleted');
 });
 
 test('page: restoring a conflict keeps it listed until the restored proposal is saved', async () => {
@@ -162,76 +160,126 @@ test('page: restoring a conflict keeps it listed until the restored proposal is 
   host.persist = true;
   const [session] = host.sessions.values();
   host.edit(session.sessionId, 3, 'הא!');
-  await clickWhenReady(page, 'live-list', 'סיום עריכה');
-  await waitFor(() => !/התנגשויות/.test(page.el('book-list').allText) && /מוצל/.test(page.el('book-list').allText), 'settled after the save');
-});
-
-test('page: 0.2.2 migration under a write failure keeps the legacy item and never touches legacy keys', async () => {
-  const host = createFakeOtzaria(), storage = createStorage();
-  const lines = host.books['id:1'].lines.map(strip);
-  let start = 0;
-  const sections = lines.map((text, index) => { const section = { index, start, end: start + text.length, text }; start += text.length + 1; return section; });
-  storage.data.set('book-session', { schemaVersion: 2, sessions: [{ id: 'old', book: { identity: { bookId: 'ספר', bookUid: 'id:1' }, details: { title: 'ספר' },
-    originalText: lines.join('\n'), sections }, editedText: lines.join('\n').replace('דלת', 'דלתות'), queue: null }] });
-  const legacy = JSON.stringify(storage.data.get('book-session'));
-  const page = await plugin({ host, storage });
-  await editInReader(page, host, []);
-  host.persist = false; // the host write fails: nothing becomes durable
-  await clickWhenReady(page, 'legacy-list', 'העבר לקורא');
-  await waitFor(() => /יסומנו כמועברים רק אחרי/.test(page.el('status').textContent), 'not marked');
-  assert.match(page.el('legacy-list').allText, /דלתות/, 'legacy item still listed');
-  storage.failSet = true; // and now the plugin cannot write either
-  host.persist = true;
-  const [session] = host.sessions.values();
-  host.edit(session.sessionId, 3, 'הא!'); // Otzaria's retried write commits the full state
   page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
-  await waitFor(() => /שמירת הטיוטה בתוסף נכשלה/.test(page.el('status').textContent), 'save failure shown');
-  assert.match(page.el('legacy-list').allText, /דלתות/, 'still listed after the failed save');
-  assert.equal(host.drafts.get('d-id:1').content, true, 'Otzaria keeps its draft');
-  storage.failSet = false;
-  const reloaded = await plugin({ host, storage }); // restart: discovery takes it over
-  await waitFor(() => !/דלתות/.test(reloaded.el('legacy-list').allText), 'covered after the durable save');
-  assert.equal(JSON.stringify(storage.data.get('book-session')), legacy, 'legacy keys untouched');
+  await waitFor(() => !/התנגשויות/.test(page.el('book-list').allText) && /2 תיקונים ממתינים/.test(page.el('book-list').allText), 'settled after the save');
 });
 
-test('page: history survives compaction and a reload', async () => {
+const opener = (host, bookUid = 'id:1') => args => {
+  (host.opened ??= []).push(args);
+  const tabId = host.openTab(bookUid); host.current = tabId;
+  return true;
+};
+const currentState = host => () => ({ currentTabId: host.current ?? null, openTabs: [...host.tabs].map(([tabId, bookUid]) => ({
+  tabId, bookUid, id: Number(bookUid.slice(3)), bookId: host.books[bookUid].bookId, type: 'text',
+  correctionSessionId: [...host.sessions.values()].find(session => !session.ended && session.tabId === tabId)?.sessionId ?? null })) });
+
+test('page: restoring a conflict of a closed book opens it and starts editing', async () => {
+  const host = createFakeOtzaria(), storage = createStorage();
+  const store = createCorrectionStore(host.instance(storage));
+  const conflict = { sectionIndex: 0, originalSourceText: 'אלף', originalText: 'אלף', proposedText: 'מוצל', reason: 'displaced' };
+  await store.saveVersion({ bookUid: 'id:1', bookId: 'ספר', changes: [], draft: { draftId: 'old', version: 1, conflicts: [conflict] } }, { sessionId: 'lost' });
+  host.nextVersion = 2;
+  const page = await plugin({ host, storage, overrides: { 'reader.openBook': opener(host), 'reader.getCurrentState': currentState(host) } });
+  await clickWhenReady(page, 'book-list', 'החזר לקורא');
+  await waitFor(() => [...host.sessions.values()].some(session => session.changes.some(change => change.proposedText === 'מוצל')), 'restored into a new session');
+  assert.equal(host.opened.length, 1);
+  assert.equal(host.opened[0].index, 0);
+});
+
+test('page: going to a book opens it for reading at the first pending paragraph', async () => {
+  const host = createFakeOtzaria(), storage = createStorage();
+  let page = await plugin({ host, storage });
+  const session = await editInReader(page, host, [[3, 'הי'], [2, 'דלת!']]);
+  page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
+  await waitFor(() => /2 תיקונים ממתינים/.test(page.el('book-list').allText), 'pending listed');
+  page = await plugin({ host, storage, overrides: { 'reader.openBook': opener(host) } });
+  await clickWhenReady(page, 'book-list', 'מעבר לספר');
+  await waitFor(() => host.opened?.length === 1, 'book opened');
+  assert.deepEqual({ ...host.opened[0] }, { bookId: host.books['id:1'].bookId, id: 1, index: 2, reader: 'native', navigateToPositionIfReused: true });
+  await sleep(200);
+  assert.ok([...host.sessions.values()].every(item => item.ended), 'no editing session is started');
+});
+
+test('page: deleting a book removes its unsent corrections only after confirmation', async () => {
+  const host = createFakeOtzaria(), storage = createStorage();
+  let answer = false;
+  const page = await plugin({ host, storage, confirm: () => answer, permissions: ['reader.local_edit', 'reader.highlight'] });
+  const session = await editInReader(page, host, [[3, 'הי']]);
+  page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
+  await waitFor(() => host.highlights?.size === 1, 'marked');
+  await clickWhenReady(page, 'book-list', 'מחק');
+  await waitFor(() => host.confirms?.length === 1, 'asked');
+  await sleep(200);
+  assert.match(page.el('book-list').allText, /1 תיקונים ממתינים/, 'declined: kept');
+  answer = true;
+  await clickWhenReady(page, 'book-list', 'מחק');
+  await waitFor(() => /אין תיקונים שממתינים/.test(page.el('book-list').allText), 'deleted');
+  await waitFor(() => host.highlights.size === 0, 'mark removed');
+  assert.equal(host.submissions.size, 0);
+});
+
+test('page: with two books one button sends them all, without asking', async () => {
+  const host = createFakeOtzaria({ books: { 'id:1': { bookId: 'אלפא', lines: ['אלף'] }, 'id:2': { bookId: 'בטא', lines: ['בית'] } } }), storage = createStorage();
+  const store = createCorrectionStore(host.instance(storage));
+  const save = (uid, original, proposed) => store.saveVersion({ bookUid: uid, bookId: host.books[uid].bookId, libraryVersion: '1',
+    changes: [{ sectionIndex: 0, originalSourceText: original, originalText: original, proposedText: proposed }],
+    draft: { draftId: `d-${uid}`, version: 1, conflicts: [] } }, { sessionId: `s-${uid}` });
+  await save('id:1', 'אלף', 'אלף!');
+  const page = await plugin({ host, storage });
+  await waitFor(() => /1 תיקונים ממתינים/.test(page.el('book-list').allText), 'one book listed');
+  assert.equal(page.el('send-all').hidden, true, 'no send-all for a single book');
+  await save('id:2', 'בית', 'בית!');
+  page.emit('plugin.resumed', {});
+  await clickWhenReady(page, 'send-all', 'שלח את כל הספרים');
+  await waitFor(() => host.submissions.size === 2, 'both sent');
+  await waitFor(() => /2 נשלחו דרך אוצריא/.test(page.el('status').textContent), 'one summary');
+  assert.equal(host.confirms ?? undefined, undefined, 'no confirmation before sending');
+  await waitFor(() => page.el('send-all').hidden, 'button gone');
+});
+
+test('page: a sent book leaves the list and its versions are compacted', async () => {
   const host = createFakeOtzaria(), storage = createStorage();
   const page = await plugin({ host, storage });
   const session = await editInReader(page, host, [[2, 'דלת!']]);
   page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
-  await clickWhenReady(page, 'book-list', 'שלח הכל');
-  // The history screen is built when it is opened, not while it is hidden.
-  page.el('nav-history').click();
-  await waitFor(() => /דלת!/.test(page.el('history-list').allText), 'history');
+  await clickWhenReady(page, 'book-list', 'שלח');
+  await waitFor(() => /אין תיקונים שממתינים/.test(page.el('book-list').allText), 'list emptied');
   await waitFor(() => ![...storage.data.keys()].some(key => key.startsWith('nc:e:')), 'compacted');
-  const reloaded = await plugin({ host, storage });
-  reloaded.el('nav-history').click();
-  await waitFor(() => /דלת!/.test(reloaded.el('history-list').allText), 'history after reload');
 });
 
-test('page: two independent proposals for one paragraph merge into one report', async () => {
+test('page: two independent proposals for one paragraph are merged into one report when sending', async () => {
   const host = createFakeOtzaria(), storage = createStorage();
   host.books['id:1'].lines[2] = 'דלת הא וו זין';
   const page = await plugin({ host, storage });
+  const ended = [];
   for (const wording of ['דלתות הא וו זין', 'דלת הא וו זינן']) {
     const session = await editInReader(page, host, [[2, wording]]);
     page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
-    await waitFor(() => !find(page, 'live-list', 'סיום עריכה'), 'session ended');
+    ended.push(session);
+    await waitFor(() => new RegExp(`${ended.length} תיקונים ממתינים`).test(page.el('book-list').allText), 'saved');
   }
-  await waitFor(() => /2 הצעות נפרדות/.test(page.el('book-list').allText), 'two proposals listed');
-  await editInReader(page, host, []);
-  await clickWhenReady(page, 'book-list', 'איחוד לדיווח אחד');
-  await waitFor(() => /אוחדו לנוסח אחד/.test(page.el('status').textContent), 'merged');
-  await waitFor(() => !/הצעות נפרדות/.test(page.el('book-list').allText), 'one proposal left');
-  const [live] = [...host.sessions.values()].filter(session => !session.ended);
-  assert.deepEqual(live.changes.map(change => change.proposedText), ['דלתות הא וו זינן']);
-  await clickWhenReady(page, 'book-list', 'שלח הכל');
+  await clickWhenReady(page, 'book-list', 'שלח');
   await waitFor(() => host.submissions.size === 1, 'one report sent');
   await sleep(300);
   const [sent] = host.submissions.values();
   assert.equal(host.submissions.size, 1);
   assert.equal(sent.params.snapshots[0].text, 'דלת הא וו זין');
-  assert.equal(host.confirms ?? undefined, undefined, 'no separate-send warning after merging');
+  assert.equal(host.confirms ?? undefined, undefined, 'nothing asked for proposals that do not collide');
+});
+
+test('page: proposals that change the same words are sent only if the user agrees', async () => {
+  const host = createFakeOtzaria(), storage = createStorage();
+  host.books['id:1'].lines[2] = 'דלת הא';
+  const page = await plugin({ host, storage, confirm: false });
+  for (const [count, wording] of [[1, 'דלתות הא'], [2, 'דלתי הא']]) {
+    const session = await editInReader(page, host, [[2, wording]]);
+    page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
+    await waitFor(() => new RegExp(`${count} תיקונים ממתינים`).test(page.el('book-list').allText), 'saved');
+  }
+  await clickWhenReady(page, 'book-list', 'שלח');
+  await waitFor(() => host.confirms?.includes('הצעות מתנגשות לאותה פסקה'), 'asked');
+  await waitFor(() => /2 נשארו לטיפול/.test(page.el('status').textContent), 'both kept');
+  assert.equal(host.submissions.size, 0);
 });
 
 test('page: a reader click in a background instance opens editing without switching tabs', async () => {
@@ -285,28 +333,20 @@ test('page: a saved proposal is marked green on the words it replaces; sending r
   const [mark] = host.highlights.values();
   assert.equal(mark.style.backgroundColor, '#4CAF50');
   await waitFor(() => storage.data.get('readerMarksPending') === true, 'the background engine may wake to redraw');
-  await clickWhenReady(page, 'book-list', 'שלח הכל');
+  await clickWhenReady(page, 'book-list', 'שלח');
   await waitFor(() => host.submissions.size === 2, 'sent');
   await waitFor(() => marked(host).length === 0, 'marks removed after sending');
   await waitFor(() => storage.data.get('readerMarksPending') === false, 'nothing left to wake for');
 });
 
-test('page: the marks setting is on by default; turning it off clears the marks and stops waking', async () => {
+test('page: marks cannot be turned off, even where an older version turned them off', async () => {
   const host = createFakeOtzaria(), storage = createStorage();
+  storage.data.set('markPendingInReader', false);
   const page = await plugin({ host, storage, permissions: withMarks });
   const session = await editInReader(page, host, [[3, 'הי']]);
   page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
-  await waitFor(() => marked(host).length === 1, 'marked by default');
-  assert.equal(page.el('marks-toggle').checked, true);
-  const toggle = page.el('marks-toggle'); toggle.checked = false;
-  for (const handler of toggle.handlers.change) handler({ target: toggle });
-  await waitFor(() => marked(host).length === 0, 'marks cleared');
-  assert.equal(storage.data.get('markPendingInReader'), false);
-  await waitFor(() => storage.data.get('readerMarksPending') === false, 'engine no longer woken');
-  assert.match(page.el('book-list').allText, /1 תיקונים ממתינים/, 'the proposal itself is kept');
-  toggle.checked = true;
-  for (const handler of toggle.handlers.change) handler({ target: toggle });
-  await waitFor(() => marked(host).length === 1, 'marks drawn again');
+  await waitFor(() => marked(host).length === 1, 'marked');
+  await waitFor(() => storage.data.get('readerMarksPending') === true, 'the engine may wake');
 });
 
 test('page: a mark whose words moved in the source is not guessed', async () => {
@@ -321,7 +361,7 @@ test('page: a mark whose words moved in the source is not guessed', async () => 
   assert.deepEqual(marked(host), []);
 });
 
-test('page: without reader.highlight nothing is marked and the setting explains why', async () => {
+test('page: without reader.highlight nothing is marked and the page explains why', async () => {
   const host = createFakeOtzaria(), storage = createStorage();
   const page = await plugin({ host, storage });
   const session = await editInReader(page, host, [[3, 'הי']]);
@@ -330,7 +370,6 @@ test('page: without reader.highlight nothing is marked and the setting explains 
   await sleep(200);
   assert.equal(host.highlights, undefined);
   assert.equal(page.el('marks-permission').hidden, false);
-  assert.equal(page.el('marks-toggle').disabled, true);
 });
 
 test('page: while reading, a change made by another instance is redrawn', async () => {
@@ -339,8 +378,11 @@ test('page: while reading, a change made by another instance is redrawn', async 
   const session = await editInReader(page, host, [[3, 'הי']]);
   page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
   await waitFor(() => marked(host).length === 1, 'marked');
-  // Another instance turned the setting off.
-  storage.data.set('markPendingInReader', false); storage.data.set('readerMarksRevision', 'off');
+  // Another instance deleted the proposal and synced its marks.
+  const other = createCorrectionStore(host.instance(storage));
+  const [item] = (await other.load()).books.get('id:1').pending;
+  await other.resolve('id:1', item.key, 'dismissed');
+  storage.data.set('readerMarksRevision', 'other');
   page.emit('reader.current_ref_changed', { currentRef: 'x' });
   await waitFor(() => marked(host).length === 0, 'cleared after the reading position changed');
 });
@@ -350,9 +392,9 @@ test('page: when no structured correction can be made, nothing is sent, no free-
   const page = await plugin({ host, storage, confirm: true });
   const session = await editInReader(page, host, [[0, 'אלף מתוקן']]);
   page.emit('reader.correctionSessionEnded', host.endByUser(session.sessionId));
-  await waitFor(() => /שלח הכל/.test(page.el('book-list').allText), 'pending');
+  await waitFor(() => /1 תיקונים ממתינים/.test(page.el('book-list').allText), 'pending');
   host.textCorrectionUnavailable = true;
-  await clickWhenReady(page, 'book-list', 'שלח הכל');
+  await clickWhenReady(page, 'book-list', 'שלח');
   await waitFor(() => /לא נשלח דבר/.test(page.el('status').allText), 'explained');
   assert.equal(host.submissions.size, 0, 'nothing sent');
   assert.equal(host.confirms ?? undefined, undefined, 'no free-text question');

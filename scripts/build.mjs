@@ -4,17 +4,16 @@ import { resolve } from 'node:path';
 import { Script } from 'node:vm';
 
 // Bundle order; app.js is the entry. watch.mjs uses the same list.
-export const MODULES = ['report-digest.js', 'changes.js', 'book.js', 'draft-storage.js', 'rpc.js',
-  'correction-store.js', 'correction-sessions.js', 'correction-submit.js', 'legacy-drafts.js', 'text-diff.js', 'book-format.js', 'reader-marks.js', 'find-replace.js', 'reader-replace.js', 'send-visibility.js', 'queued-status.js', 'diagnostics.js', 'app.js'];
+export const MODULES = ['report-digest.js', 'book.js', 'rpc.js',
+  'correction-store.js', 'correction-sessions.js', 'correction-submit.js', 'text-diff.js', 'book-format.js', 'reader-marks.js', 'find-replace.js', 'reader-replace.js', 'send-visibility.js', 'diagnostics.js', 'app.js'];
 const local = MODULES.map(name => name.replace(/\.js$/, '').replace(/[-.]/g, '\$&')).join('|');
 
 // This deliberately supports only this project's local modules. Unexpected module
 // syntax fails the build instead of silently producing a broken installed plugin.
 // The background engine (background.html) shows nothing: it is built without
-// the display formatting of diffs and without the read-only 0.2.2 drafts,
-// which only a visible page shows. Their functions are only called from those
-// views, which a background instance never builds.
-export const BACKGROUND_EXCLUDED = ['book-format.js', 'legacy-drafts.js', 'draft-storage.js', 'changes.js'];
+// the display formatting of diffs, which only a visible page shows. It is only
+// called from views that a background instance never builds.
+export const BACKGROUND_EXCLUDED = ['book-format.js'];
 export const BACKGROUND_MODULES = MODULES.filter(name => !BACKGROUND_EXCLUDED.includes(name));
 export async function build() { return bundle(MODULES, 'app.bundle.js'); }
 export async function buildBackground() { return bundle(BACKGROUND_MODULES, 'background.bundle.js'); }

@@ -69,18 +69,6 @@ test('QA loading: native restore rejects changed DB source atomically after defe
   const after = await native('reader.getCorrectionSession', { sessionId: current.sessionId });
   assert.deepEqual(after.changes, before.changes); assert.equal(after.revision, before.revision);
 });
-test('QA loading page: preview works with empty source maps from a lazily loaded reader', async () => {
-  const host = createFakeOtzaria({ books: { 'id:1': { bookId: 'QA', lines: ['אב אב', 'שמור', 'אב'] } } });
-  const page = await plugin({ host, storage: createStorage(), sdkOverrides: { 'reader.getSectionTextMap': () => ({ sourceText: '' }) } });
-  await editInReader(page, host, []);
-  await clickWhenReady(page, 'live-list', 'חיפוש והחלפה');
-  page.el('replace-query').value = 'אב'; page.el('replace-with').value = 'אם'; page.el('replace-whole-words').checked = true;
-  page.el('replace-preview').click();
-  await waitFor(() => /3 התאמות/.test(page.el('replace-summary').textContent) && !page.el('replace-apply').disabled, 'preview ready despite lazy maps');
-  assert.equal(page.rpcCalls.filter(c => c.method === 'reader.getSectionTextMap').length, 0);
-  assert.equal(page.rpcCalls.filter(c => c.method === 'reader.restoreCorrectionDraft').length, 0);
-  assert.equal(host.submissions.size, 0);
-});
 test('QA loading diagnostics: storage success noise cannot erase the original loading error', async () => {
   const storage = createStorage(), d = createDiagnostics(storage.call, { id: 'qa', now: () => 1000, schedule: () => 1, cancel() {} });
   await d.start(); d.error('replacement.error', { code: 'error.original_loading_failure' });

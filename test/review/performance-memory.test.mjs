@@ -62,22 +62,3 @@ test('memory: 100 edit cycles settle (heap after 100 is close to after 50)', asy
   assert.ok(at100 - at50 < 2 * 1024 * 1024, `heap grew ${Math.round((at100 - at50) / 1024)} KiB over 50 cycles`);
 });
 
-test('memory: leaving the history screen releases its cards', async () => {
-  const host = createFakeOtzaria(), storage = createStorage(), store = createCorrectionStore(storage.call);
-  await store.saveVersion({ bookUid: 'id:1', bookId: 'ספר', libraryVersion: '1', draftId: 'd', version: 1, conflicts: [],
-    changes: Array.from({ length: 20 }, (_, i) => ({ sectionIndex: i, originalSourceText: `מקור ${i}`, originalText: `מקור ${i}`, proposedText: `תיקון ${i}` })) });
-  for (const item of (await store.load()).books.get('id:1').pending) {
-    await store.resolve('id:1', item.key, 'sent', { result: { reportId: `r${item.sectionIndex}`, status: 'sent' }, sectionIndex: item.sectionIndex,
-      originalText: item.originalText, proposedText: item.proposedText });
-  }
-  const page = await plugin({ host, storage });
-  await waitFor(() => page.rpcCalls.some(c => c.method === 'reader.listCorrectionDrafts'), 'booted');
-  page.el('nav-history').click();
-  await waitFor(() => page.el('history-list').children.length === 20, 'history shown');
-  const ref = new WeakRef(page.el('history-list').children[0]);
-  page.el('nav-work').click();
-  assert.equal(page.el('history-list').children.length, 0);
-  assert.equal(await collected(ref), true, 'cards collectable');
-  page.el('nav-history').click();
-  await waitFor(() => page.el('history-list').children.length === 20, 'rebuilt when reopened');
-});
